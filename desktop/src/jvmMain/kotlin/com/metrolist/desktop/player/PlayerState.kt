@@ -81,6 +81,8 @@ class PlayerState {
 
     /** How many consecutive stream re-resolve retries have been attempted for the current song. */
     private var streamRetryCount = 0
+    /** A stream must stay healthy for this long before retry backoff is reset. */
+    private var playbackStartedAtMs = 0L
     private var preparedNext: PlayerSong? = null
     private val poTokenGenerator = PoTokenGenerator()
     private val mpv = MpvAudioPlayer()
@@ -109,7 +111,15 @@ class PlayerState {
         mpv.onPositionUpdate = { posMs ->
             if (isPlaying) {
                 currentPosition = posMs
-                lastPlaybackProgressAtMs = System.currentTimeMillis()
+                val now = System.currentTimeMillis()
+                lastPlaybackProgressAtMs = now
+                // A URL that yields one position update and immediately dies is
+                // not a successful recovery. Keeping the backoff avoids hammering
+                // unofficial clients/CDNs during a bad period.
+                if (streamRetryCount > 0 && now - playbackStartedAtMs >= 20_000L) {
+                    println("[Player] Stream stayed healthy for 20s; resetting retry backoff")
+                    streamRetryCount = 0
+                }
                 updateCurrentLyric()
             }
         }
@@ -119,8 +129,8 @@ class PlayerState {
             isPlaying = true
             isLoadingStream = false
             streamError = null
-            streamRetryCount = 0
-            lastPlaybackProgressAtMs = System.currentTimeMillis()
+            playbackStartedAtMs = System.currentTimeMillis()
+            lastPlaybackProgressAtMs = playbackStartedAtMs
             com.metrolist.desktop.data.StreamCache.setPlaybackActive(true)
             preloadNextTrack()
         }
@@ -166,6 +176,7 @@ class PlayerState {
 
         val generation = ++playbackGeneration
         streamRetryCount = 0
+        playbackStartedAtMs = 0L
         preparedNext = null
         currentSong = song
         duration = song.durationMs
@@ -520,6 +531,13 @@ class PlayerState {
         return currentPosition >= duration - completionToleranceMs
     }
 
+    private fun recoveryMessage(reason: String): String = when {
+        reason.startsWith("mpv exited") -> "Stream connection was interrupted"
+        reason.contains("Stream stalled") -> "Stream stopped responding"
+        reason == "mpv executable was not found" -> "Playback engine is unavailable"
+        else -> reason
+    }
+
     private fun scheduleRecovery(reason: String, cancelActiveResolution: Boolean = true) {
         val song = currentSong ?: return
         val generation = playbackGeneration
@@ -542,7 +560,9 @@ class PlayerState {
             5 -> 15_000L
             else -> 30_000L
         }
-        streamError = "$reason — retrying in ${delayMs / 1000}s"
+        // Keep low-level mpv/CDN diagnostics in logs. They are useful for
+        // debugging, but not actionable or readable in the compact player bar.
+        streamError = "${recoveryMessage(reason)} — reconnecting in ${delayMs / 1000}s"
         println("[Player] $reason at ${resumeAt}ms; retry $attempt in ${delayMs}ms")
         retryJob = scope.launch(Dispatchers.IO) {
             delay(delayMs)
@@ -812,7 +832,11 @@ class PlayerState {
             try {
                 val requestBuilder = Request.Builder()
                     .url(url)
-                    .head()
+                    // HEAD can succeed while the subsequent media GET is denied
+                    // by a YouTube CDN. Probe the same range-style GET mpv uses,
+                    // so a rejected/expired URL is discarded before playback.
+                    .get()
+                    .header("Range", "bytes=0-1")
                     .header("User-Agent", playbackUserAgent(clientName))
 
                 if (clientName.contains("WEB")) {
