@@ -70,7 +70,11 @@ class PlayerState {
     private var resolveJob: Job? = null
     private var preloadJob: Job? = null
     private var retryJob: Job? = null
+    private var streamWatchdogJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+
+    /** Time of the last verified mpv position update; used to detect a hung stream. */
+    @Volatile private var lastPlaybackProgressAtMs = 0L
 
     /** Monotonically increasing token that makes stale resolver callbacks harmless. */
     private var playbackGeneration = 0L
@@ -105,6 +109,7 @@ class PlayerState {
         mpv.onPositionUpdate = { posMs ->
             if (isPlaying) {
                 currentPosition = posMs
+                lastPlaybackProgressAtMs = System.currentTimeMillis()
                 updateCurrentLyric()
             }
         }
@@ -115,12 +120,20 @@ class PlayerState {
             isLoadingStream = false
             streamError = null
             streamRetryCount = 0
+            lastPlaybackProgressAtMs = System.currentTimeMillis()
             com.metrolist.desktop.data.StreamCache.setPlaybackActive(true)
             preloadNextTrack()
         }
 
-        mpv.onTrackEnd = { success ->
-            if (success) handleTrackCompleted() else scheduleRecovery("Stream interrupted")
+        mpv.onTrackEnd = { success, detail ->
+            // Some demuxer/network failures still make mpv exit with 0 after it
+            // has initialized. Do not silently skip the rest of a song in that
+            // case; a fresh URL can continue from the last confirmed position.
+            if (success && hasReachedTrackEnd()) {
+                handleTrackCompleted()
+            } else {
+                scheduleRecovery(detail ?: "Stream interrupted")
+            }
         }
 
         scope.launch(Dispatchers.IO) {
@@ -148,6 +161,7 @@ class PlayerState {
         resolveJob?.cancel()
         preloadJob?.cancel()
         retryJob?.cancel()
+        stopStreamWatchdog()
         lyricsJob?.cancel()
 
         val generation = ++playbackGeneration
@@ -433,6 +447,7 @@ class PlayerState {
         println("[Player] Playing URL with client=${winner.clientName}")
         mpv.play(finalUrl, winner.clientName, mediaTitle)
         mpv.setVolume((volume * 100).toInt())
+        startStreamWatchdog(generation, videoId)
         if (resumePositionMs > 0) {
             mpv.seekTo((resumePositionMs - 750L).coerceAtLeast(0L) / 1000.0)
         }
@@ -470,6 +485,7 @@ class PlayerState {
     }
 
     private fun handleTrackCompleted() {
+        stopStreamWatchdog()
         isPlaying = false
         streamRetryCount = 0
         val prepared = preparedNext
@@ -496,11 +512,20 @@ class PlayerState {
         }
     }
 
+    private fun hasReachedTrackEnd(): Boolean {
+        if (duration <= 0L) return true
+        // Metadata durations and decoder timestamps can differ slightly. Allow
+        // 2% (at least 3s, at most 10s) for a genuine natural completion.
+        val completionToleranceMs = (duration / 50L).coerceIn(3_000L, 10_000L)
+        return currentPosition >= duration - completionToleranceMs
+    }
+
     private fun scheduleRecovery(reason: String, cancelActiveResolution: Boolean = true) {
         val song = currentSong ?: return
         val generation = playbackGeneration
         val resumeAt = currentPosition
         retryJob?.cancel()
+        stopStreamWatchdog()
         if (cancelActiveResolution) resolveJob?.cancel()
         preloadJob?.cancel()
         preparedNext = null
@@ -545,6 +570,9 @@ class PlayerState {
     }
 
     fun togglePlayPause() {
+        // Global media keys / Space must not create a phantom "playing" state
+        // when the player has not been assigned a track yet.
+        if (currentSong == null) return
         if (isPlaying) {
             pause()
         } else {
@@ -574,6 +602,7 @@ class PlayerState {
     }
 
     fun resume() {
+        if (currentSong == null) return
         if (isLoadingStream) {
             val song = currentSong ?: return
             retryJob?.cancel()
@@ -614,6 +643,7 @@ class PlayerState {
         resolveJob?.cancel()
         preloadJob?.cancel()
         retryJob?.cancel()
+        stopStreamWatchdog()
         preparedNext = null
         mpv.stop()
         isPlaying = false
@@ -827,6 +857,40 @@ class PlayerState {
         lyricsJob?.cancel()
         stop()
         scope.cancel()
+    }
+
+    /**
+     * mpv can keep its process alive while a CDN connection has stopped making
+     * progress. Without this, there is no exit callback and the app can remain
+     * in a buffering state indefinitely. A fresh YouTube URL is safer than
+     * asking mpv to reuse a potentially expired one.
+     */
+    private fun startStreamWatchdog(generation: Long, videoId: String) {
+        stopStreamWatchdog()
+        lastPlaybackProgressAtMs = System.currentTimeMillis()
+        streamWatchdogJob = scope.launch(Dispatchers.IO) {
+            while (isCurrent(generation, videoId)) {
+                delay(5_000L)
+                if (!isCurrent(generation, videoId)) return@launch
+
+                // A user-paused stream has no position updates by design. Keep
+                // the watchdog armed so it resumes monitoring on playback.
+                if (!isLoadingStream && !isPlaying) continue
+                if (!mpv.isRunning) return@launch // mpv's exit callback handles it.
+
+                val stalledForMs = System.currentTimeMillis() - lastPlaybackProgressAtMs
+                val limitMs = if (isLoadingStream) 45_000L else 35_000L
+                if (stalledForMs >= limitMs) {
+                    scheduleRecovery("Stream stalled for ${stalledForMs / 1000}s")
+                    return@launch
+                }
+            }
+        }
+    }
+
+    private fun stopStreamWatchdog() {
+        streamWatchdogJob?.cancel()
+        streamWatchdogJob = null
     }
 
     companion object {

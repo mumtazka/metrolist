@@ -16,22 +16,28 @@ class MpvAudioPlayer {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val positionRegex = Regex("""POS:(\d+\.?\d*)""")
 
-    var onTrackEnd: ((success: Boolean) -> Unit)? = null
+    /**
+     * Called when mpv exits. [detail] retains the last useful mpv line, which
+     * makes CDN, expired-URL, and HTTP failures diagnosable in production.
+     */
+    var onTrackEnd: ((success: Boolean, detail: String?) -> Unit)? = null
     var onPlaybackStarted: (() -> Unit)? = null
     var onPositionUpdate: ((Long) -> Unit)? = null
 
     @Volatile private var isStopping = false
     @Volatile private var playbackStartedFired = false
+    @Volatile private var lastDiagnostic: String? = null
 
     fun play(url: String, clientName: String = "WEB_REMIX", mediaTitle: String? = null) {
         stop()
         isStopping = false
         playbackStartedFired = false
+        lastDiagnostic = null
 
         val executable = MpvSetupHelper.getMpvExecutable()
         if (executable == null) {
             println("[mpv] ERROR: mpv not found")
-            onTrackEnd?.invoke(false)
+            onTrackEnd?.invoke(false, "mpv executable was not found")
             return
         }
 
@@ -65,8 +71,10 @@ class MpvAudioPlayer {
             "--cache-pause-initial=no",
             "--demuxer-max-bytes=32MiB",
             "--demuxer-readahead-secs=15",
-            "--cache-secs=60",
-            "--network-timeout=15",
+            "--cache-secs=90",
+            // Fifteen seconds is too aggressive for CDN hand-offs and Wi-Fi
+            // jitter. PlayerState detects an actual lack of progress separately.
+            "--network-timeout=45",
             "--stream-buffer-size=1MiB",
             "--term-status-msg=POS:" + "\${=time-pos}",
             url,
@@ -85,11 +93,15 @@ class MpvAudioPlayer {
             scope.launch {
                 val exitCode = process.waitFor()
                 println("[mpv] Process exited with code $exitCode")
-                if (!isStopping && process == mpvProcess) onTrackEnd?.invoke(exitCode == 0 || exitCode == 4)
+                if (!isStopping && process == mpvProcess) {
+                    // mpv uses 0 for normal end-of-file. Code 4 is a signal/default
+                    // quit, so it needs stream recovery rather than queue advancement.
+                    onTrackEnd?.invoke(exitCode == 0, exitDetail(exitCode))
+                }
             }
         } catch (error: Exception) {
             println("[mpv] Failed to start: ${error.message}")
-            onTrackEnd?.invoke(false)
+            onTrackEnd?.invoke(false, error.message ?: "mpv failed to start")
         }
     }
 
@@ -122,7 +134,10 @@ class MpvAudioPlayer {
                             onPlaybackStarted?.invoke()
                         }
                         onPositionUpdate?.invoke(positionMs)
-                    } else if (line.isNotBlank()) println("[mpv/out] $line")
+                    } else if (line.isNotBlank()) {
+                        lastDiagnostic = line
+                        println("[mpv/out] $line")
+                    }
                 }
             }
         } catch (_: Exception) {}
@@ -153,5 +168,10 @@ class MpvAudioPlayer {
         clientName.contains("ANDROID") || clientName.contains("VR") -> "com.google.android.youtube/21.03.38 (Linux; U; Android 14) gzip"
         clientName.contains("IOS") || clientName.contains("IPAD") -> "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)"
         else -> "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+    }
+
+    private fun exitDetail(exitCode: Int): String {
+        val diagnostic = lastDiagnostic?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+        return "mpv exited with code $exitCode$diagnostic"
     }
 }

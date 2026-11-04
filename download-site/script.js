@@ -105,17 +105,14 @@
     if (FINE_POINTER && !REDUCED_MOTION) {
         $$('[data-tilt]').forEach(attachTilt);
 
-        /* Hero: deeper tilt on the phone + parallax layers */
+        /* Hero parallax layers */
         const scene = $('#device-scene');
-        const phone = $('#hero-phone');
-        if (scene && phone) {
+        if (scene) {
             const parallaxEls = $$('[data-parallax]');
             scene.addEventListener('mousemove', (e) => {
                 const rect = scene.getBoundingClientRect();
                 const px = (e.clientX - rect.left) / rect.width;
                 const py = (e.clientY - rect.top) / rect.height;
-                phone.style.setProperty('--ry', `${(px - 0.5) * 16}deg`);
-                phone.style.setProperty('--rx', `${(0.5 - py) * 14}deg`);
                 parallaxEls.forEach((el) => {
                     const depth = parseFloat(el.dataset.parallax) || 0;
                     el.style.setProperty('--px', `${(px - 0.5) * depth}px`);
@@ -123,8 +120,6 @@
                 });
             });
             scene.addEventListener('mouseleave', () => {
-                phone.style.setProperty('--rx', '0deg');
-                phone.style.setProperty('--ry', '0deg');
                 parallaxEls.forEach((el) => {
                     el.style.setProperty('--px', '0px');
                     el.style.setProperty('--py', '0px');
@@ -143,99 +138,6 @@
             btn.addEventListener('mouseleave', () => {
                 btn.style.transform = '';
             });
-        });
-    }
-
-    /* ================= Hero device switcher: desktop ↔ mobile 3D turn ================= */
-    const deviceToggle = $('#device-toggle');
-    if (deviceToggle) {
-        const tabs = $$('.device-tab', deviceToggle);
-        const pill = $('.toggle-pill', deviceToggle);
-        const faces = $$('.device-face');
-        const order = { desktop: 0, mobile: 1 };
-        let current = 'mobile';
-        let autoTimer = null;
-        let userStopped = false;
-
-        function movePill() {
-            const active = $('.device-tab.active', deviceToggle);
-            if (!active || !pill) return;
-            pill.style.width = `${active.offsetWidth}px`;
-            pill.style.transform = `translateX(${active.offsetLeft - 4}px)`;
-        }
-
-        function switchDevice(name, fromUser) {
-            if (!(name in order) || name === current) return;
-            const prev = current;
-            current = name;
-
-            tabs.forEach((tab) => {
-                const on = tab.dataset.device === name;
-                tab.classList.toggle('active', on);
-                tab.setAttribute('aria-selected', String(on));
-            });
-            movePill();
-
-            faces.forEach((face) => {
-                const faceName = face.dataset.face;
-                if (faceName === name) {
-                    const enterFromLeft = order[name] < order[prev];
-                    face.style.transition = 'none';
-                    face.dataset.state = enterFromLeft ? 'off-left' : 'off-right';
-                    void face.offsetHeight;
-                    face.style.transition = '';
-                    face.dataset.state = 'active';
-                    face.setAttribute('aria-hidden', 'false');
-                } else {
-                    face.dataset.state = order[faceName] > order[name] ? 'off-right' : 'off-left';
-                    face.setAttribute('aria-hidden', 'true');
-                }
-            });
-
-            if (fromUser) {
-                userStopped = true;
-                stopAutoCycle();
-            }
-        }
-
-        function startAutoCycle() {
-            if (REDUCED_MOTION || userStopped || autoTimer) return;
-            autoTimer = window.setInterval(() => {
-                switchDevice(current === 'mobile' ? 'desktop' : 'mobile', false);
-            }, 4500);
-        }
-
-        function stopAutoCycle() {
-            if (autoTimer) {
-                window.clearInterval(autoTimer);
-                autoTimer = null;
-            }
-        }
-
-        tabs.forEach((tab) => {
-            tab.addEventListener('click', () => switchDevice(tab.dataset.device, true));
-        });
-        window.addEventListener('resize', movePill);
-        window.addEventListener('load', movePill);
-        if (document.fonts && document.fonts.ready) {
-            document.fonts.ready.then(movePill);
-        }
-        movePill();
-        startAutoCycle();
-
-        const stageEl = $('#device-stage');
-        if (stageEl && 'IntersectionObserver' in window) {
-            new IntersectionObserver((entries) => {
-                entries.forEach((entry) => {
-                    if (entry.isIntersecting) startAutoCycle();
-                    else stopAutoCycle();
-                });
-            }, { threshold: 0.2 }).observe(stageEl);
-        }
-
-        document.addEventListener('visibilitychange', () => {
-            if (document.hidden) stopAutoCycle();
-            else startAutoCycle();
         });
     }
 
@@ -262,6 +164,52 @@
         updateShots();
     }
 
+    /* ================= Desktop screenshot carousel ================= */
+    const carousel = $('#desktop-carousel');
+    if (carousel) {
+        const images = [
+            'assets/metrolist-desktop.webp',
+            'assets/metrolist-desktop-detail.webp',
+            'assets/metrolist-listen-together.webp',
+            'assets/metrolist-lyrics.webp',
+            'assets/metrolist-settings.webp',
+        ];
+        const titles = ['Search and playback', 'Search results', 'Listen Together', 'Lyrics', 'Settings'];
+        const image = $('#carousel-image', carousel);
+        const title = $('#carousel-title', carousel);
+        const count = $('#carousel-count', carousel);
+        const thumbs = $$('.carousel-thumb', carousel);
+        const slide = $('.carousel-slide', carousel);
+        let index = 0;
+
+        function renderCarousel(nextIndex) {
+            index = (nextIndex + images.length) % images.length;
+            slide.classList.add('is-changing');
+            window.setTimeout(() => {
+                image.src = images[index];
+                image.alt = `Metrolist Desktop ${titles[index].toLowerCase()} screen`;
+                title.textContent = titles[index];
+                count.textContent = `${String(index + 1).padStart(2, '0')} / ${String(images.length).padStart(2, '0')}`;
+                thumbs.forEach((thumb, thumbIndex) => {
+                    const active = thumbIndex === index;
+                    thumb.classList.toggle('active', active);
+                    thumb.setAttribute('aria-selected', String(active));
+                });
+                slide.classList.remove('is-changing');
+            }, REDUCED_MOTION ? 0 : 160);
+        }
+
+        $('.carousel-prev', carousel).addEventListener('click', () => renderCarousel(index - 1));
+        $('.carousel-next', carousel).addEventListener('click', () => renderCarousel(index + 1));
+        thumbs.forEach((thumb) => {
+            thumb.addEventListener('click', () => renderCarousel(Number(thumb.dataset.index)));
+        });
+        carousel.addEventListener('keydown', (event) => {
+            if (event.key === 'ArrowLeft') renderCarousel(index - 1);
+            if (event.key === 'ArrowRight') renderCarousel(index + 1);
+        });
+    }
+
     /* ================= Toast ================= */
     let toastTimer = null;
     function showToast(message) {
@@ -280,12 +228,6 @@
     const CACHE_TTL = 60 * 60 * 1000;
 
     const PLATFORMS = {
-        android: {
-            name: 'Android',
-            icon: 'ri-android-fill',
-            desc: 'Download the APK, allow installs from unknown sources and press play.',
-            test: (n) => /\.apk$/i.test(n) || /android/i.test(n),
-        },
         windows: {
             name: 'Windows',
             icon: 'ri-windows-fill',
@@ -299,11 +241,10 @@
             test: (n) => /\.deb$/i.test(n) || /linux/i.test(n),
         },
     };
-    const PLATFORM_ORDER = ['android', 'windows', 'linux'];
+    const PLATFORM_ORDER = ['windows', 'linux'];
 
     function detectOS() {
         const ua = navigator.userAgent.toLowerCase();
-        if (/android/.test(ua)) return 'android';
         if (/win/.test(ua)) return 'windows';
         if (/linux|cros|x11/.test(ua)) return 'linux';
         return null;
@@ -377,7 +318,7 @@
         const badgeText = $('#badge-text');
 
         const detected = detectOS();
-        let current = detected || 'android';
+        let current = detected || 'windows';
         let release = null;
 
         function assetFor(id) {

@@ -36,6 +36,8 @@ data class DesktopConfig(
     val themeColorArgb: Int? = null,
     val pureBlack: Boolean = true,
     val lyricsPanelHeightDp: Float = 360f,
+    /** Lyrics presentation: "line" for the original view, "word" for karaoke mode. */
+    val lyricsDisplayMode: String = "line",
     val audioCacheSizeMb: Int = 100,
     val dynamicColorFromAlbumArt: Boolean = true,
     val sidebarPlaylistOrder: List<String> = emptyList(),

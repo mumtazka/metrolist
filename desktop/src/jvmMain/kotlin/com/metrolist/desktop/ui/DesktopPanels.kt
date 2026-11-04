@@ -920,9 +920,13 @@ fun TopBar(
                                 onSearchBoundsChanged(coordinates.boundsInRoot())
                             }
                             .onFocusChanged { focusState ->
-                                isGlobalSearchFocused = focusState.isFocused
-                                viewModel.isTextInputActive = focusState.isFocused
-                                if (!focusState.isFocused) {
+                                // OutlinedTextField delegates actual keyboard focus to
+                                // an inner editor. `isFocused` can therefore be false
+                                // while the user is typing; `hasFocus` includes that
+                                // child and keeps global Space shortcuts disabled.
+                                isGlobalSearchFocused = focusState.hasFocus
+                                viewModel.isTextInputActive = focusState.hasFocus
+                                if (!focusState.hasFocus) {
                                     onDropdownBoundsChanged(null)
                                 }
                             }

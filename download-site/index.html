@@ -4,9 +4,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Metrolist — Seamless playback. Everywhere.</title>
+    <title>Metrolist Desktop — Seamless playback.</title>
     <meta name="description"
-        content="Metrolist is a free, open-source YouTube Music client for Android, Windows and Linux. Synced lyrics, offline cache, listen together, Material You themes.">
+        content="Metrolist Desktop is a free, open-source YouTube Music client for Windows and Linux. Synced lyrics, offline cache, listen together, Material 3 themes.">
     <meta name="theme-color" content="#050505">
     <link rel="canonical" href="https://metrolist-bay.vercel.app/">
     <link rel="icon" type="image/png" href="app-icon.png">
@@ -14,14 +14,14 @@
 
     <meta property="og:type" content="website">
     <meta property="og:url" content="https://metrolist-bay.vercel.app/">
-    <meta property="og:title" content="Metrolist — Seamless playback. Everywhere.">
+    <meta property="og:title" content="Metrolist Desktop — Seamless playback.">
     <meta property="og:description"
-        content="Free, open-source YouTube Music client for Android, Windows and Linux. Synced lyrics, offline cache, listen together.">
+        content="Free, open-source YouTube Music client for Windows and Linux. Synced lyrics, offline cache, listen together.">
     <meta property="og:image" content="app-icon.png">
     <meta name="twitter:card" content="summary">
-    <meta name="twitter:title" content="Metrolist — Seamless playback. Everywhere.">
+    <meta name="twitter:title" content="Metrolist Desktop — Seamless playback.">
     <meta name="twitter:description"
-        content="Free, open-source YouTube Music client for Android, Windows and Linux.">
+        content="Free, open-source YouTube Music client for Windows and Linux.">
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -78,7 +78,7 @@
                         </span>
                     </h1>
                     <p class="hero-subtitle reveal" style="--d:.35s">
-                        A free, open-source YouTube Music client for Android, Windows and Linux —
+                        A free, open-source YouTube Music client for Windows and Linux —
                         with synced lyrics, offline cache and real-time listening sessions with friends.
                     </p>
                     <div class="hero-actions reveal" style="--d:.45s">
@@ -91,7 +91,6 @@
                         </a>
                     </div>
                     <ul class="hero-meta reveal" style="--d:.55s">
-                        <li><i class="ri-android-fill" aria-hidden="true"></i> Android</li>
                         <li><i class="ri-windows-fill" aria-hidden="true"></i> Windows</li>
                         <li><i class="ri-ubuntu-fill" aria-hidden="true"></i> Linux</li>
                         <li><i class="ri-heart-line" aria-hidden="true"></i> 100% free</li>
@@ -102,20 +101,15 @@
                     <div class="glow-orb orb-1" data-parallax="18" aria-hidden="true"></div>
                     <div class="glow-orb orb-2" data-parallax="-24" aria-hidden="true"></div>
 
-                    <div class="device-stage" id="device-stage">
-                        <div class="device-toggle" id="device-toggle" role="tablist"
-                            aria-label="Preview device">
-                            <span class="toggle-pill" aria-hidden="true"></span>
-                            <button type="button" class="device-tab" role="tab" data-device="desktop"
-                                aria-selected="false">Desktop</button>
-                            <button type="button" class="device-tab active" role="tab"
-                                data-device="mobile" aria-selected="true">Mobile</button>
-                        </div>
+                    <figure class="hero-screenshot reveal">
+                        <img src="assets/metrolist-desktop.webp" alt="Metrolist Desktop search and playback screen">
+                    </figure>
 
+                    <div class="device-stage" id="device-stage" hidden>
                         <div class="device-scene" id="device-scene">
                             <!-- Desktop preview -->
-                            <div class="device-face" data-face="desktop" data-state="off-left"
-                                aria-hidden="true">
+                            <div class="device-face" data-face="desktop" data-state="active"
+                                aria-hidden="false">
                                 <div class="app-window app-window--mini">
                                     <aside class="app-sidebar">
                                         <div class="app-logo">
@@ -251,27 +245,6 @@
                                 </div>
                             </div>
 
-                            <!-- Mobile preview -->
-                            <div class="device-face" data-face="mobile" data-state="active">
-                                <div class="phone-stage" id="phone-stage" aria-hidden="true">
-                                    <div class="phone-float">
-                                        <div class="phone" id="hero-phone">
-                                            <div class="phone-notch"></div>
-                                            <div class="phone-screen">
-                                                <img src="https://raw.githubusercontent.com/MetrolistGroup/Metrolist/main/fastlane/metadata/android/en-US/images/screenshots/screenshot_5.png"
-                                                    alt="" width="280" height="622" decoding="async">
-                                            </div>
-                                            <div class="phone-glare"></div>
-                                        </div>
-                                    </div>
-                                    <div class="floating-chip chip-lyrics" data-parallax="30">
-                                        <i class="ri-chat-quote-line"></i> Synced lyrics
-                                    </div>
-                                    <div class="floating-chip chip-together" data-parallax="-14">
-                                        <i class="ri-user-shared-line"></i> Listen together
-                                    </div>
-                                </div>
-                            </div>
                         </div>
                     </div>
                 </div>
@@ -329,10 +302,48 @@
         <section id="screenshots" class="section">
             <p class="section-badge reveal">Screenshots</p>
             <h2 class="section-title reveal">Designed down to the pixel.</h2>
-            <p class="section-sub reveal">The same Metrolist experience on your phone and your
-                computer — Material 3 through and through.</p>
+            <p class="section-sub reveal">A focused desktop experience for Windows and Linux —
+                Material 3 through and through.</p>
 
-            <figure class="shot shot-wide reveal" data-scroll-rotate>
+            <div class="desktop-carousel reveal" id="desktop-carousel" aria-label="Metrolist Desktop screenshots">
+                <div class="carousel-stage">
+                    <button class="carousel-arrow carousel-prev" type="button" aria-label="Previous screenshot">
+                        <i class="ri-arrow-left-line" aria-hidden="true"></i>
+                    </button>
+                    <div class="carousel-slide">
+                        <img id="carousel-image" src="assets/metrolist-desktop.webp" alt="Metrolist Desktop search and playback screen">
+                    </div>
+                    <button class="carousel-arrow carousel-next" type="button" aria-label="Next screenshot">
+                        <i class="ri-arrow-right-line" aria-hidden="true"></i>
+                    </button>
+                </div>
+                <div class="carousel-caption">
+                    <div>
+                        <span class="carousel-kicker">Metrolist Desktop</span>
+                        <h3 id="carousel-title">Search and playback</h3>
+                    </div>
+                    <span class="carousel-count" id="carousel-count">01 / 05</span>
+                </div>
+                <div class="carousel-thumbs" role="tablist" aria-label="Choose screenshot">
+                    <button class="carousel-thumb active" type="button" role="tab" aria-selected="true" data-index="0">
+                        <img src="assets/metrolist-desktop.webp" alt="Search and playback thumbnail">
+                    </button>
+                    <button class="carousel-thumb" type="button" role="tab" aria-selected="false" data-index="1">
+                        <img src="assets/metrolist-desktop-detail.webp" alt="Search results thumbnail">
+                    </button>
+                    <button class="carousel-thumb" type="button" role="tab" aria-selected="false" data-index="2">
+                        <img src="assets/metrolist-listen-together.webp" alt="Listen Together thumbnail">
+                    </button>
+                    <button class="carousel-thumb" type="button" role="tab" aria-selected="false" data-index="3">
+                        <img src="assets/metrolist-lyrics.webp" alt="Lyrics thumbnail">
+                    </button>
+                    <button class="carousel-thumb" type="button" role="tab" aria-selected="false" data-index="4">
+                        <img src="assets/metrolist-settings.webp" alt="Settings thumbnail">
+                    </button>
+                </div>
+            </div>
+
+            <figure class="shot shot-wide reveal" data-scroll-rotate hidden>
                 <div class="shot-frame app-shot-frame">
                     <div class="app-window">
                         <aside class="app-sidebar">
@@ -506,49 +517,18 @@
                 <figcaption>Desktop app — Windows &amp; Linux</figcaption>
             </figure>
 
-            <p class="shots-sublabel reveal">On mobile</p>
-            <div class="shots-row">
-                <figure class="shot reveal" data-scroll-rotate style="--d:.05s">
-                    <div class="shot-frame">
-                        <img src="https://raw.githubusercontent.com/MetrolistGroup/Metrolist/main/fastlane/metadata/android/en-US/images/screenshots/screenshot_1.png"
-                            alt="Metrolist home screen with personalized quick picks" loading="lazy"
-                            decoding="async" width="360" height="800">
-                    </div>
-                    <figcaption>Home &amp; quick picks</figcaption>
-                </figure>
-                <figure class="shot reveal" data-scroll-rotate style="--d:.15s">
-                    <div class="shot-frame">
-                        <img src="https://raw.githubusercontent.com/MetrolistGroup/Metrolist/main/fastlane/metadata/android/en-US/images/screenshots/screenshot_5.png"
-                            alt="Metrolist player screen with album art and controls" loading="lazy"
-                            decoding="async" width="360" height="800">
-                    </div>
-                    <figcaption>Player</figcaption>
-                </figure>
-                <figure class="shot reveal" data-scroll-rotate style="--d:.25s">
-                    <div class="shot-frame">
-                        <img src="https://raw.githubusercontent.com/MetrolistGroup/Metrolist/main/fastlane/metadata/android/en-US/images/screenshots/screenshot_6.png"
-                            alt="Metrolist player showing live synced lyrics" loading="lazy"
-                            decoding="async" width="360" height="800">
-                    </div>
-                    <figcaption>Live lyrics</figcaption>
-                </figure>
-            </div>
         </section>
 
         <!-- ============ DOWNLOADS ============ -->
         <section id="downloads" class="section">
-            <p class="section-badge reveal">Cross-platform</p>
-            <h2 class="section-title reveal">Available on all your favorite devices.</h2>
+            <p class="section-badge reveal">Desktop downloads</p>
+            <h2 class="section-title reveal">Built for your desktop.</h2>
             <p class="section-sub reveal">Grab the latest stable release for your platform — we
                 detected it for you, but double-check before downloading.</p>
 
             <div class="dl-panel reveal" id="dl-panel">
                 <div class="dl-tabs" id="dl-tabs" role="tablist" aria-label="Choose platform">
                     <span class="dl-tab-pill" aria-hidden="true"></span>
-                    <button type="button" class="dl-tab" role="tab" data-platform="android"
-                        aria-selected="false">
-                        <i class="ri-android-fill" aria-hidden="true"></i> Android
-                    </button>
                     <button type="button" class="dl-tab" role="tab" data-platform="windows"
                         aria-selected="false">
                         <i class="ri-windows-fill" aria-hidden="true"></i> Windows
@@ -560,16 +540,16 @@
                 </div>
 
                 <div class="dl-body">
-                    <div class="dl-icon-wrap" id="dl-icon-wrap" data-platform="android">
-                        <i class="ri-android-fill" id="dl-icon" aria-hidden="true"></i>
+                    <div class="dl-icon-wrap" id="dl-icon-wrap" data-platform="windows">
+                        <i class="ri-windows-fill" id="dl-icon" aria-hidden="true"></i>
                     </div>
                     <div class="dl-info">
                         <div class="dl-recommend" id="dl-recommend" hidden>
                             <span class="pulse-dot" aria-hidden="true"></span> Recommended for your
                             device
                         </div>
-                        <h3 class="dl-title" id="dl-title">Metrolist for Android</h3>
-                        <p class="dl-desc" id="dl-desc">Install the APK and press play.</p>
+                        <h3 class="dl-title" id="dl-title">Metrolist for Windows</h3>
+                        <p class="dl-desc" id="dl-desc">Run the installer, launch Metrolist and start listening.</p>
                         <p class="dl-meta" id="dl-meta">
                             <span class="skeleton skeleton-text" style="width:120px"></span>
                         </p>
@@ -580,7 +560,7 @@
                     <a class="btn btn-primary btn-large" id="dl-btn"
                         href="https://github.com/mumtazka/metrolist/releases">
                         <i class="ri-download-line" aria-hidden="true"></i>
-                        Download for <span id="dl-btn-os">Android</span>
+                        Download for <span id="dl-btn-os">Windows</span>
                     </a>
                     <button type="button" class="btn btn-ghost" id="dl-copy">
                         <i class="ri-link-copy-line" aria-hidden="true"></i> Copy link
@@ -620,7 +600,7 @@
                         <i class="ri-add-line" aria-hidden="true"></i>
                     </summary>
                     <div class="faq-answer">
-                        <p>Android (APK), Windows (.exe) and Linux (.deb). A macOS build is not
+                        <p>Windows (.exe) and Linux (.deb). A macOS build is not
                             available yet.</p>
                     </div>
                 </details>
@@ -678,6 +658,8 @@
                 <a href="https://github.com/mumtazka/metrolist/blob/main/LICENSE" target="_blank"
                     rel="noopener">
                     <i class="ri-government-line" aria-hidden="true"></i> GPL License</a>
+                <a href="https://metrolist.cc/" target="_blank" rel="noopener">
+                    <i class="ri-smartphone-line" aria-hidden="true"></i> Mobile app</a>
             </nav>
             <p class="footer-copy">&copy; 2026 Metrolist contributors.</p>
         </div>

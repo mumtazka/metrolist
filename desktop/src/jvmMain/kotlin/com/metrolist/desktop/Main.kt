@@ -97,6 +97,8 @@ private const val DefaultLyricsPanelHeightDp = 360f
 private const val MinLyricsPanelHeightDp = 200f
 private const val MaxLyricsPanelHeightDp = 600f
 
+enum class LyricsDisplayMode { LINE, WORD }
+
 private fun normalizeLyricsPanelHeight(panelHeightDp: Float): Float =
     if (panelHeightDp.isFinite()) {
         panelHeightDp.coerceIn(MinLyricsPanelHeightDp, MaxLyricsPanelHeightDp)
@@ -141,6 +143,17 @@ fun main() = application {
         onPreviewKeyEvent = { event ->
             if (event.type == KeyEventType.KeyDown) {
                 when (event.key) {
+                    // Text inputs own Space so searches and dialog fields can
+                    // receive normal whitespace. Outside typing mode it is only
+                    // a play/pause toggle for the already selected track.
+                    Key.Spacebar -> {
+                        if (!viewModel.isTextInputActive && playerState.currentSong != null) {
+                            playerState.togglePlayPause()
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     Key.MediaPlayPause -> {
                         playerState.togglePlayPause()
                         true
@@ -257,6 +270,12 @@ fun main() = application {
                 normalizeLyricsPanelHeight(savedConfig.lyricsPanelHeightDp),
             )
         }
+        var lyricsDisplayMode by remember {
+            mutableStateOf(
+                if (savedConfig.lyricsDisplayMode == "word") LyricsDisplayMode.WORD
+                else LyricsDisplayMode.LINE,
+            )
+        }
         // Cache size: load saved value and initialize the StreamCache singleton
         var audioCacheSize by remember {
             val size = com.metrolist.desktop.data.CacheSize.fromMb(savedConfig.audioCacheSizeMb)
@@ -280,6 +299,7 @@ fun main() = application {
                 pureBlack = pureBlack,
                 themeColorArgb = argb,
                 lyricsPanelHeightDp = normalizeLyricsPanelHeight(lyricsPanelHeightDp),
+                lyricsDisplayMode = if (lyricsDisplayMode == LyricsDisplayMode.WORD) "word" else "line",
                 audioCacheSizeMb = (audioCacheSize.bytes / 1024 / 1024).toInt(),
                 dynamicColorFromAlbumArt = dynamicColor,
             )
@@ -322,7 +342,7 @@ fun main() = application {
         }
 
         // Persist settings when they change
-        LaunchedEffect(pureBlack, manualThemeColor, dynamicColor) {
+        LaunchedEffect(pureBlack, manualThemeColor, dynamicColor, lyricsDisplayMode) {
             saveDesktopConfig()
         }
 
@@ -381,22 +401,6 @@ fun main() = application {
                     .fillMaxSize()
                     .focusable()
                     .focusRequester(focusRequester)
-                    // Handle space only when no text input owns the keyboard focus.
-                    // TextField key events can bubble to this root, so relying on
-                    // the child to consume Space is not sufficient: without this
-                    // guard, typing a space in search also toggles playback.
-                    .onKeyEvent { event ->
-                        if (
-                            event.type == KeyEventType.KeyDown &&
-                            event.key == Key.Spacebar &&
-                            !viewModel.isTextInputActive
-                        ) {
-                            playerState.togglePlayPause()
-                            true
-                        } else {
-                            false
-                        }
-                    }
                     .onFocusEvent { state ->
                         if (state.isFocused) {
                             println("[KeyEvent] Window focused — media keys active")
@@ -513,6 +517,8 @@ fun main() = application {
                                         SpotifyLyricsScreen(
                                             playerState = playerState,
                                             themeColor = themeColor,
+                                            displayMode = lyricsDisplayMode,
+                                            onDisplayModeChange = { lyricsDisplayMode = it },
                                             onClose = { playerState.showLyrics = false },
                                         )
                                     } else {
@@ -4473,8 +4479,8 @@ fun PlayerBar(playerState: PlayerState, syncClient: DesktopSyncClient, viewModel
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         val statusText = when {
-                            playerState.isLoadingStream -> "Buffering stream..."
                             playerState.streamError != null -> playerState.streamError ?: "Error"
+                            playerState.isLoadingStream -> "Buffering stream..."
                             else -> song.artist
                         }
                         Text(
@@ -4777,11 +4783,19 @@ fun PlayerBar(playerState: PlayerState, syncClient: DesktopSyncClient, viewModel
 fun SpotifyLyricsScreen(
     playerState: PlayerState,
     themeColor: Color,
+    displayMode: LyricsDisplayMode,
+    onDisplayModeChange: (LyricsDisplayMode) -> Unit,
     onClose: () -> Unit,
 ) {
     val lyrics = playerState.lyrics
     val currentIndex = playerState.currentLyricIndex
     val listState = rememberLazyListState()
+    val hasSync = lyrics.any { it.timeMs >= 0 }
+    // Never fabricate word timestamps from line-synced LRC. Showing accurate
+    // line sync is better than karaoke that is confidently wrong.
+    val timedLyricLines = lyrics.filter { it.timeMs >= 0 && it.text.isNotBlank() }
+    val hasAccurateWordSync = timedLyricLines.isNotEmpty() &&
+        timedLyricLines.all { it.words.isNotEmpty() }
 
     // Smooth auto-scroll to current lyric line (~35% down viewport)
     LaunchedEffect(currentIndex) {
@@ -4884,41 +4898,83 @@ fun SpotifyLyricsScreen(
                 }
             }
             else -> {
-                val hasSync = lyrics.any { it.timeMs >= 0 }
-
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(top = 80.dp, bottom = 260.dp, start = 56.dp, end = 56.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    itemsIndexed(lyrics) { index, line ->
-                        val isCurrent = hasSync && index == currentIndex
-                        val isPast = hasSync && currentIndex >= 0 && index < currentIndex
-                        val isSynced = line.timeMs >= 0
-
-                        SpotifyLyricLineRow(
-                            text = line.text.ifBlank { "♪" },
-                            isCurrent = isCurrent,
-                            isPast = isPast,
-                            isSynced = isSynced,
-                            onClick = {
-                                if (isSynced) {
-                                    playerState.seekTo(line.timeMs)
-                                }
-                            },
-                        )
+                if (displayMode == LyricsDisplayMode.WORD && hasAccurateWordSync) {
+                    val wordTimings = remember(lyrics) {
+                        lyrics.flatMapIndexed { index, line ->
+                            lyricWordTimings(line, lyrics.getOrNull(index + 1)?.timeMs ?: -1L)
+                        }
                     }
+                    KaraokeWordFocus(
+                        words = wordTimings,
+                            playbackPositionMs = playerState.currentPosition,
+                        onSeek = { playerState.seekTo(it) },
+                    )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(top = 80.dp, bottom = 260.dp, start = 56.dp, end = 56.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        itemsIndexed(lyrics) { index, line ->
+                            val isCurrent = hasSync && index == currentIndex
+                            val isPast = hasSync && currentIndex >= 0 && index < currentIndex
+                            val isSynced = line.timeMs >= 0
 
-                    item {
-                        Spacer(Modifier.height(48.dp))
-                        Text(
-                            text = "Lyrics provided by LRCLIB",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = Color.White.copy(alpha = 0.35f),
-                        )
+                            SpotifyLyricLineRow(
+                                text = line.text.ifBlank { "♪" },
+                                isCurrent = isCurrent,
+                                isPast = isPast,
+                                isSynced = isSynced,
+                                onClick = { if (isSynced) playerState.seekTo(line.timeMs) },
+                            )
+                        }
+
+                        item {
+                            Spacer(Modifier.height(48.dp))
+                            Text(
+                                text = "Lyrics provided by LRCLIB",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White.copy(alpha = 0.35f),
+                            )
+                        }
                     }
+                }
+            }
+        }
+
+        if (lyrics.isNotEmpty() && displayMode == LyricsDisplayMode.WORD && !hasAccurateWordSync) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 36.dp),
+                shape = RoundedCornerShape(16.dp),
+                color = Color.Black.copy(alpha = 0.38f),
+            ) {
+                Text(
+                    text = "Word timing isn't available — showing line-synced lyrics.",
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White.copy(alpha = 0.78f),
+                )
+            }
+        }
+
+        // Switch between the original line-based presentation and karaoke words.
+        Surface(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(24.dp),
+            shape = RoundedCornerShape(24.dp),
+            color = Color.Black.copy(alpha = 0.35f),
+        ) {
+            Row(modifier = Modifier.padding(3.dp)) {
+                LyricsModeButton(Icons.AutoMirrored.Rounded.Subject, "Line lyrics", displayMode == LyricsDisplayMode.LINE) {
+                    onDisplayModeChange(LyricsDisplayMode.LINE)
+                }
+                LyricsModeButton(Icons.Rounded.TextFields, "Word lyrics", displayMode == LyricsDisplayMode.WORD) {
+                    onDisplayModeChange(LyricsDisplayMode.WORD)
                 }
             }
         }
@@ -4956,6 +5012,191 @@ fun SpotifyLyricsScreen(
                     )
                 )
         )
+    }
+}
+
+@Composable
+private fun LyricsModeButton(icon: ImageVector, description: String, selected: Boolean, onClick: () -> Unit) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(if (selected) Color.White.copy(alpha = 0.16f) else Color.Transparent),
+    ) {
+        Icon(
+            icon,
+            contentDescription = description,
+            tint = Color.White.copy(alpha = if (selected) 1f else 0.55f),
+            modifier = Modifier.size(19.dp),
+        )
+    }
+}
+
+private data class LyricWordTiming(val word: String, val startMs: Long, val endMs: Long)
+
+private fun lyricWordTimings(line: LyricLine, nextLineTimeMs: Long): List<LyricWordTiming> =
+    line.words.mapIndexed { index, word ->
+        LyricWordTiming(
+            word = word.text,
+            startMs = word.timeMs,
+            endMs = word.endTimeMs
+                ?: line.words.getOrNull(index + 1)?.timeMs
+                ?: nextLineTimeMs.takeIf { it > word.timeMs }
+                ?: (word.timeMs + 1_000L),
+        )
+    }
+
+@Composable
+private fun KaraokeWordFocus(
+    words: List<LyricWordTiming>,
+    playbackPositionMs: Long,
+    onSeek: (Long) -> Unit,
+) {
+    val activeIndex = if (words.isEmpty()) {
+        -1
+    } else {
+        words.indexOfLast { playbackPositionMs >= it.startMs }.coerceIn(0, words.lastIndex)
+    }
+    val currentWord = words.getOrNull(activeIndex)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(start = 56.dp, end = 56.dp, top = 90.dp, bottom = 180.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    enabled = currentWord != null,
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    indication = null,
+                ) { currentWord?.let { onSeek(it.startMs) } },
+            contentAlignment = Alignment.Center,
+        ) {
+            // Keep the active word centered; only the old/new stack fades through it.
+            AnimatedContent(
+                targetState = activeIndex,
+                transitionSpec = {
+                    fadeIn(animationSpec = tween(90)) togetherWith
+                        fadeOut(animationSpec = tween(90))
+                },
+                label = "wordStackFade",
+            ) { index ->
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(34.dp),
+                ) {
+                    KaraokeFocusWord(
+                        word = words.getOrNull(index - 1)?.word ?: "",
+                        fontSize = 38.sp,
+                        alpha = 0.30f,
+                    )
+                    KaraokeFocusWord(
+                        word = words.getOrNull(index)?.word ?: "♪",
+                        fontSize = 72.sp,
+                        alpha = 1f,
+                        isActive = true,
+                    )
+                    KaraokeFocusWord(
+                        word = words.getOrNull(index + 1)?.word ?: "",
+                        fontSize = 38.sp,
+                        alpha = 0.30f,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KaraokeFocusWord(
+    word: String,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    alpha: Float,
+    modifier: Modifier = Modifier,
+    isActive: Boolean = false,
+) {
+    Text(
+        text = word,
+        modifier = modifier,
+        style = TextStyle(
+            fontSize = fontSize,
+            lineHeight = fontSize * 1.2f,
+            fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
+            letterSpacing = if (isActive) (-1.2).sp else (-0.6).sp,
+        ),
+        color = Color.White.copy(alpha = alpha),
+        textAlign = TextAlign.Center,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
+@Composable
+private fun KaraokeLyricLineRow(
+    line: LyricLine,
+    nextLineTimeMs: Long,
+    playbackPositionMs: Long,
+    isPast: Boolean,
+    onClick: () -> Unit,
+) {
+    var isHovered by remember { mutableStateOf(false) }
+    val timings = remember(line, nextLineTimeMs) { lyricWordTimings(line, nextLineTimeMs) }
+    val activeWord = timings.indexOfFirst { playbackPositionMs in it.startMs until it.endMs }
+    val lineHasStarted = timings.isNotEmpty() && playbackPositionMs >= timings.first().startMs
+
+    FlowRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onPointerEvent(PointerEventType.Enter) { isHovered = true }
+            .onPointerEvent(PointerEventType.Exit) { isHovered = false }
+            .clickable(
+                enabled = line.timeMs >= 0,
+                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                indication = null,
+            ) { onClick() }
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (timings.isEmpty()) {
+            Text("♪", fontSize = 30.sp, color = Color.White.copy(alpha = 0.38f))
+        }
+        timings.forEachIndexed { index, timing ->
+            val isActive = index == activeWord
+            val alphaTarget = when {
+                isActive -> 1f
+                isHovered -> 0.8f
+                isPast || (lineHasStarted && index < activeWord) -> 0.38f
+                else -> 0.38f
+            }
+            val alpha by animateFloatAsState(alphaTarget, tween(240), label = "wordAlpha")
+            val scale by animateFloatAsState(
+                if (isActive) 1.16f else 1f,
+                spring(stiffness = Spring.StiffnessMediumLow),
+                label = "wordScale",
+            )
+            Text(
+                text = timing.word,
+                style = TextStyle(
+                    fontSize = if (isActive) 34.sp else 30.sp,
+                    lineHeight = if (isActive) 44.sp else 40.sp,
+                    fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.Bold,
+                    letterSpacing = (-0.5).sp,
+                ),
+                color = Color.White.copy(alpha = alpha),
+                modifier = Modifier.graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    transformOrigin = TransformOrigin(0.5f, 0.5f)
+                },
+            )
+        }
     }
 }
 
