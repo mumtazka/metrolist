@@ -85,6 +85,11 @@ class PlayerState {
     private val poTokenGenerator = PoTokenGenerator()
     private val mpv = MpvAudioPlayer()
     private val httpClient = OkHttpClient.Builder()
+    internal val spectrumLevels get() = mpv.spectrumLevels
+
+    internal fun enableSpectrum(enabled: Boolean) {
+        mpv.spectrumEnabled = enabled
+    }
         .proxy(YouTube.proxy)
         .build()
 

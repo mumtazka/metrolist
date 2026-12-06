@@ -109,3 +109,18 @@ compose.desktop {
         }
     }
 }
+
+// Hyprland's XWayland windows need the AWT non-reparenting hint at JVM startup.
+val hyprlandSession = providers.environmentVariable("HYPRLAND_INSTANCE_SIGNATURE").isPresent ||
+    providers.environmentVariable("XDG_CURRENT_DESKTOP").orNull
+        ?.split(':')?.any { it.equals("Hyprland", ignoreCase = true) } == true
+
+tasks.withType<JavaExec>().configureEach {
+    if (name == "run") {
+        // The configuration cache can reuse a JavaExec environment from an X11-only run.
+        providers.environmentVariable("WAYLAND_DISPLAY").orNull?.let { environment("WAYLAND_DISPLAY", it) }
+        if (hyprlandSession && !providers.environmentVariable("_JAVA_AWT_WM_NONREPARENTING").isPresent) {
+            environment("_JAVA_AWT_WM_NONREPARENTING", "1")
+        }
+    }
+}

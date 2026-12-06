@@ -5,6 +5,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -15,6 +19,23 @@ class MpvAudioPlayer {
     private var ipcSocket = ""
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val positionRegex = Regex("""POS:(\d+\.?\d*)""")
+
+    private val mutableSpectrumLevels = MutableStateFlow<List<Float>>(emptyList())
+    internal val spectrumLevels = mutableSpectrumLevels.asStateFlow()
+
+    @Volatile
+    internal var spectrumEnabled = false
+        set(enabled) {
+            if (field == enabled) return
+            field = enabled
+            if (!enabled) mutableSpectrumLevels.value = emptyList()
+            if (playbackStartedFired) updateSpectrumFilter()
+        }
+
+    private fun updateSpectrumFilter() {
+        if (spectrumEnabled) sendCommand("af", "add", spectrumFilter)
+        else sendCommand("af", "remove", spectrumFilterLabel)
+    }
 
     /**
      * Called when mpv exits. [detail] retains the last useful mpv line, which
@@ -113,6 +134,7 @@ class MpvAudioPlayer {
 
     fun stop() {
         isStopping = true
+        mutableSpectrumLevels.value = emptyList()
         try {
             mpvProcess?.destroyForcibly()
             mpvProcess = null
@@ -123,14 +145,20 @@ class MpvAudioPlayer {
     val isRunning: Boolean get() = mpvProcess?.isAlive == true
 
     private fun readOutput(process: Process) {
+        val spectrumReader = MpvSpectrumReader()
         try {
             BufferedReader(InputStreamReader(process.inputStream)).useLines { lines ->
                 lines.forEach { line ->
+                    if (process != mpvProcess) return@forEach
+                    if (spectrumReader.consume(line) { if (spectrumEnabled) mutableSpectrumLevels.value = it }) {
+                        return@forEach
+                    }
                     val match = positionRegex.find(line)
                     if (match != null) {
                         val positionMs = ((match.groupValues[1].toDoubleOrNull() ?: 0.0) * 1000).toLong()
                         if (!playbackStartedFired) {
                             playbackStartedFired = true
+                            if (spectrumEnabled) updateSpectrumFilter()
                             onPlaybackStarted?.invoke()
                         }
                         onPositionUpdate?.invoke(positionMs)
@@ -144,17 +172,18 @@ class MpvAudioPlayer {
     }
 
     private fun sendCommand(vararg args: String) {
-        if (ipcSocket.isBlank()) return
+        val socket = ipcSocket
+        if (socket.isBlank()) return
         scope.launch {
             try {
-                val json = "{\"command\":[${args.joinToString(",") { "\"$it\"" }}]}\n"
+                val json = "{\"command\":${JsonArray(args.map(::JsonPrimitive))}}\n"
                 if (System.getProperty("os.name").lowercase().contains("win")) {
-                    java.io.RandomAccessFile(ipcSocket, "rw").use { it.writeBytes(json) }
+                    java.io.RandomAccessFile(socket, "rw").use { it.writeBytes(json) }
                 } else {
-                    val socketFile = File(ipcSocket)
+                    val socketFile = File(socket)
                     if (!socketFile.exists()) return@launch
                     val channel = java.nio.channels.SocketChannel.open(java.net.StandardProtocolFamily.UNIX)
-                    channel.connect(java.net.UnixDomainSocketAddress.of(ipcSocket))
+                    channel.connect(java.net.UnixDomainSocketAddress.of(socket))
                     channel.write(java.nio.ByteBuffer.wrap(json.toByteArray()))
                     channel.close()
                 }

@@ -73,7 +73,10 @@ import com.metrolist.desktop.sync.DesktopSyncClient
 import com.metrolist.desktop.sync.DesktopListenTogetherClient
 import com.metrolist.desktop.media.createDesktopMediaSession
 import com.metrolist.desktop.media.toMediaSnapshot
+import com.metrolist.desktop.auth.PlaybackWidgetsConfig
 import com.metrolist.desktop.ui.AsyncImage
+import com.metrolist.desktop.ui.component.PlaybackWidgetSettings
+import com.metrolist.desktop.ui.component.PlaybackWidgetWindows
 import com.metrolist.desktop.ui.AddToPlaylistButton
 import com.metrolist.desktop.ui.LeftSidebarPanel
 import com.metrolist.desktop.ui.LocalPlaylistNameDialog
@@ -125,6 +128,13 @@ fun main() = application {
         placement = WindowPlacement.Maximized,
     )
     var windowVisible by remember { mutableStateOf(true) }
+    val savedConfig = remember { DesktopPreferences.load() }
+    var widgets by remember { mutableStateOf(savedConfig.playbackWidgets) }
+    var wallpaperStatus by remember { mutableStateOf<String?>(null) }
+    var pureBlack by remember { mutableStateOf(savedConfig.pureBlack) }
+    var themeColor by remember {
+        mutableStateOf(savedConfig.themeColorArgb?.let(::Color) ?: DefaultThemeColor)
+    }
 
     val scope = rememberCoroutineScope()
     val viewModel = remember { DesktopViewModel(scope) }
@@ -259,12 +269,6 @@ fun main() = application {
 
 
         // Load persisted settings from disk
-        val savedConfig = remember { DesktopPreferences.load() }
-        var pureBlack by remember { mutableStateOf(savedConfig.pureBlack) }
-        var themeColor by remember {
-            val savedArgb = savedConfig.themeColorArgb
-            mutableStateOf(if (savedArgb != null) Color(savedArgb) else DefaultThemeColor)
-        }
         var lyricsPanelHeightDp by remember {
             mutableStateOf(
                 normalizeLyricsPanelHeight(savedConfig.lyricsPanelHeightDp),
@@ -315,6 +319,7 @@ fun main() = application {
             viewModel.loadHome()
         }
 
+                playbackWidgets = widgets,
         // Auto-connect sync when logged in
         LaunchedEffect(viewModel.accountEmail) {
             val email = viewModel.accountEmail
@@ -342,7 +347,7 @@ fun main() = application {
         }
 
         // Persist settings when they change
-        LaunchedEffect(pureBlack, manualThemeColor, dynamicColor, lyricsDisplayMode) {
+        LaunchedEffect(pureBlack, manualThemeColor, dynamicColor, lyricsDisplayMode, widgets) {
             saveDesktopConfig()
         }
 
@@ -590,6 +595,7 @@ fun main() = application {
                         if (playerState.currentSong != null) {
                             PlayerBar(playerState, syncClient, viewModel)
                         }
+                                                widgets, { widgets = it }, wallpaperStatus,
                     }
                 }
             }
@@ -653,6 +659,11 @@ fun Modifier.hoverBackground(
 fun HomeScreen(
     viewModel: DesktopViewModel,
     playerState: PlayerState,
+    PlaybackWidgetWindows(
+        playerState, widgets, pureBlack, themeColor,
+        fullscreen = windowState.placement == WindowPlacement.Fullscreen,
+        reportStatus = { wallpaperStatus = it },
+    ) { update -> widgets = update(widgets) }
     onOpenPlaylist: (PlaylistItem) -> Unit,
 ) {
     when {
@@ -3101,6 +3112,9 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
+    widgets: PlaybackWidgetsConfig,
+    onWidgetsChanged: (PlaybackWidgetsConfig) -> Unit,
+    wallpaperStatus: String?,
             )
             Spacer(Modifier.height(16.dp))
 
@@ -3190,6 +3204,8 @@ fun SettingsScreen(
                 // Card 2: Pure black AMOLED background
                 Material3SettingsCard(shape = settingsCardShape(1, 3)) {
                     Material3SettingsRow(
+            PlaybackWidgetSettings(widgets, wallpaperStatus, onWidgetsChanged)
+
                         title = "Pure black background",
                         subtitle = "AMOLED-friendly deep black background across panels",
                         icon = Icons.Rounded.DarkMode,

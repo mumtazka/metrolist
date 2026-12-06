@@ -27,6 +27,29 @@ data class RecentSearchEntry(
 )
 
 @Serializable
+data class WidgetPosition(val x: Int, val y: Int)
+
+@Serializable
+data class PlaybackWidgetsConfig(
+    val player: Boolean = false,
+    val lyrics: Boolean = false,
+    val spectrum: Boolean = false,
+    val spectrumOnPlayer: Boolean = false,
+    val spectrumWave: Boolean = false,
+    val spectrumHideFullscreen: Boolean = false,
+    val spectrumBarWidth: Int = 17,
+    val spectrumSpacing: Int = 3,
+    val spectrumRounding: Int = 0,
+    val spectrumOpacity: Int = 100,
+    val spectrumHeight: Int = 320,
+    val useCava: Boolean = true,
+    val wallpaperLyricsPosition: WidgetPosition? = null,
+    val playerPosition: WidgetPosition? = null,
+    val lyricsPosition: WidgetPosition? = null,
+    val spectrumPosition: WidgetPosition? = null,
+)
+
+@Serializable
 data class DesktopConfig(
     val cookie: String = "",
     val visitorData: String = "",
@@ -35,6 +58,7 @@ data class DesktopConfig(
     val accountEmail: String = "",
     val themeColorArgb: Int? = null,
     val pureBlack: Boolean = true,
+    val playbackWidgets: PlaybackWidgetsConfig = PlaybackWidgetsConfig(),
     val lyricsPanelHeightDp: Float = 360f,
     /** Lyrics presentation: "line" for the original view, "word" for karaoke mode. */
     val lyricsDisplayMode: String = "line",

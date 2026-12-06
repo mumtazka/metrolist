@@ -46,6 +46,12 @@ To run the application from Gradle:
 ./gradlew :desktop:run
 ```
 
+## Desktop playback widgets
+
+The **Wallpaper lyrics** and **Wallpaper visualizer** switches place the widgets below application windows. On Linux this requires a Wayland compositor with layer-shell and `quickshell` on PATH. **Import End-4 wallpaper settings** reads the existing illogical-impulse configuration without writing to it. The Wayland layer also uses End-4's generated palette and lyric font when present.
+
+On Windows the wallpaper widgets use Explorer's WorkerW window. The visualizer can read system output from CAVA on PATH, including Windows WASAPI loopback. Disable **Use CAVA system audio** to use Metrolist playback only. The floating player remains available independently of the wallpaper layer.
+
 ## Contributing
 
 Contributions are very welcome. Whether you want to fix a bug, improve the desktop UX, add tests, polish a platform integration, or help with documentation, your work can make this project better.
