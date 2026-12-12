@@ -45,6 +45,7 @@ pub struct Settings {
     pub height: u16,
     pub width: u16,
     pub spacing: u16,
+    pub rounding: u16,
     pub opacity: u8,
     pub hide_fullscreen: bool,
 }
@@ -57,6 +58,7 @@ impl Default for Settings {
             height: 320,
             width: 17,
             spacing: 3,
+            rounding: 0,
             opacity: 100,
             hide_fullscreen: false,
         }
@@ -68,6 +70,7 @@ impl Settings {
         self.height = self.height.clamp(40, 480);
         self.width = self.width.clamp(3, 50);
         self.spacing = self.spacing.min(12);
+        self.rounding = self.rounding.min(12);
         self.opacity = self.opacity.min(100);
     }
 
@@ -97,6 +100,7 @@ impl Settings {
         self.height = number("height", self.height);
         self.width = number("targetBarWidth", self.width);
         self.spacing = number("barSpacing", self.spacing);
+        self.rounding = number("barRounding", self.rounding);
         if let Some(opacity) = config.get("opacity").and_then(Value::as_f64) {
             self.opacity = (opacity * 100.0).round() as u8;
         }
@@ -441,9 +445,22 @@ fn draw(pixels: &mut [u32], width: usize, height: usize, frame: Frame) {
             let right = (((i + 1) as f32 * step).round() as usize)
                 .saturating_sub(gap)
                 .min(width);
-            for row in height.saturating_sub(amplitude.round() as usize)..height {
-                if left < right {
-                    pixels[row * width + left..row * width + right].fill(solid);
+            let bar_height = (amplitude.round() as usize).min(height);
+            let top = height - bar_height;
+            let radius = usize::from(frame.settings.rounding)
+                .min(right.saturating_sub(left) / 2)
+                .min(bar_height / 2);
+            for row in top..height {
+                let edge = (row - top).min(height - 1 - row);
+                let inset = if edge < radius {
+                    let r = radius as f32;
+                    let dy = r - edge as f32 - 0.5;
+                    (r - (r * r - dy * dy).sqrt()).round() as usize
+                } else {
+                    0
+                };
+                if left + inset < right.saturating_sub(inset) {
+                    pixels[row * width + left + inset..row * width + right - inset].fill(solid);
                 }
             }
         }

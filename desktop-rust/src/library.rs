@@ -1,8 +1,10 @@
 use crate::catalog::{Track, valid_id};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsStr,
     fs,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -16,6 +18,103 @@ pub struct Playlist {
     pub name: String,
     #[serde(alias = "songs")]
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub cover: Option<PlaylistCover>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PlaylistCover {
+    Icon(PlaylistIcon),
+    Image { key: String, data: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaylistIcon {
+    Music,
+    Heart,
+    Star,
+    Wave,
+    Record,
+}
+
+impl PlaylistIcon {
+    pub const ALL: [Self; 5] = [
+        Self::Music,
+        Self::Heart,
+        Self::Star,
+        Self::Wave,
+        Self::Record,
+    ];
+
+    pub fn appearance(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Music => ("note", "Music note"),
+            Self::Heart => ("♥", "Heart"),
+            Self::Star => ("✦", "Star"),
+            Self::Wave => ("spectrum", "Wave"),
+            Self::Record => ("record", "Record"),
+        }
+    }
+}
+
+impl PlaylistCover {
+    pub fn import(path: &Path) -> Result<Self, String> {
+        const INPUT_LIMIT: u64 = 16 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .and_then(|file| file.take(INPUT_LIMIT + 1).read_to_end(&mut bytes))
+            .map_err(|_| "Couldn’t read the image.".to_owned())?;
+        if bytes.len() as u64 > INPUT_LIMIT {
+            return Err("Choose an image smaller than 16 MB.".into());
+        }
+        let mut reader = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|_| "Couldn’t read the image format.".to_owned())?;
+        if !matches!(
+            reader.format(),
+            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+        ) {
+            return Err("Choose a PNG, JPEG or WebP image.".into());
+        }
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(96 * 1024 * 1024);
+        reader.limits(limits);
+        let image = reader
+            .decode()
+            .map_err(|_| "Couldn’t decode this image.".to_owned())?;
+        let cover = image
+            .resize_to_fill(160, 160, image::imageops::FilterType::Triangle)
+            .into_rgba8();
+        let mut png = Cursor::new(Vec::new());
+        cover
+            .write_to(&mut png, image::ImageFormat::Png)
+            .map_err(|_| "Couldn’t save the cover.".to_owned())?;
+        Ok(Self::Image {
+            key: id()?,
+            data: STANDARD.encode(png.into_inner()),
+        })
+    }
+
+    pub fn pixels(data: &str) -> Option<eframe::egui::ColorImage> {
+        if data.len() > 180_000 {
+            return None;
+        }
+        let bytes = STANDARD.decode(data).ok()?;
+        let mut reader =
+            image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(160);
+        limits.max_image_height = Some(160);
+        limits.max_alloc = Some(1024 * 1024);
+        reader.limits(limits);
+        let image = reader.decode().ok()?.into_rgba8();
+        Some(eframe::egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        ))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -186,6 +285,33 @@ pub fn download_audio(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn playlist_cover_survives_preferences_roundtrip_without_the_source_image() {
+        let image = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+        image::RgbaImage::from_pixel(280, 200, image::Rgba([25, 52, 130, 255]))
+            .save(image.path())
+            .unwrap();
+        let cover = PlaylistCover::import(image.path()).unwrap();
+        let old: Playlist = serde_json::from_str(r#"{"id":"a","name":"Mix","songs":[]}"#).unwrap();
+        assert!(old.cover.is_none());
+        let playlist = Playlist {
+            cover: Some(cover),
+            ..old
+        };
+        let storage = serde_json::to_string(&playlist).unwrap();
+        image.close().unwrap();
+        let saved: Playlist = serde_json::from_str(&storage).unwrap();
+        let Some(PlaylistCover::Image { data, .. }) = saved.cover else {
+            panic!("missing imported image")
+        };
+        let pixels = PlaylistCover::pixels(&data).unwrap();
+        assert_eq!(pixels.size, [160, 160]);
+        assert_eq!(
+            pixels.pixels[0],
+            eframe::egui::Color32::from_rgb(25, 52, 130)
+        );
+    }
+
     use super::*;
 
     #[cfg(unix)]

@@ -57,6 +57,99 @@ pub fn search_category(
     load(agent, "search", json!({"query": query, "params": params})).map(|body| sections(&body))
 }
 
+pub fn radio(agent: &ureq::Agent, seed: &str) -> Result<Vec<Track>, String> {
+    if !valid_id(seed) {
+        return Err("Invalid radio seed.".into());
+    }
+    let body = load(
+        agent,
+        "next",
+        json!({
+            "videoId": seed,
+            "playlistId": format!("RDAMVM{seed}"),
+            "enablePersistentPlaylistPanel": true,
+            "isAudioOnly": true,
+            "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+        }),
+    )?;
+    let panel = radio_panel(&body).ok_or("YouTube Music did not return a radio queue.")?;
+    let tracks = radio_tracks(panel, seed);
+    if tracks.is_empty()
+        && let Some(endpoint) = panel.iter().find_map(|entry| entry.pointer(
+            "/automixPreviewVideoRenderer/content/automixPlaylistVideoRenderer/navigationEndpoint/watchPlaylistEndpoint",
+        ))
+        && let Some(playlist) = endpoint.get("playlistId").and_then(Value::as_str).filter(|id| valid_browse_id(id))
+    {
+        let mut request = json!({"playlistId": playlist, "isAudioOnly": true, "enablePersistentPlaylistPanel": true});
+        if let Some(params) = endpoint.get("params").and_then(Value::as_str) {
+            request["params"] = json!(params);
+        }
+        let body = load(agent, "next", request)?;
+        return Ok(radio_panel(&body).map_or_else(Vec::new, |panel| radio_tracks(panel, seed)));
+    }
+    Ok(tracks)
+}
+
+fn radio_panel(body: &Value) -> Option<&Vec<Value>> {
+    body.pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")
+        .and_then(Value::as_array)?
+        .iter()
+        .find_map(|tab| tab.pointer("/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents").and_then(Value::as_array))
+}
+
+fn radio_tracks(entries: &[Value], seed: &str) -> Vec<Track> {
+    let mut seen = HashSet::from([seed]);
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let item = entry.get("playlistPanelVideoRenderer").or_else(|| {
+                entry.pointer(
+                    "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+                )
+            })?;
+            let id = item.get("videoId").and_then(Value::as_str)?;
+            let title = item
+                .pointer("/title/runs/0/text")
+                .or_else(|| item.pointer("/title/simpleText"))
+                .and_then(Value::as_str)?;
+            if !valid_id(id) || title.trim().is_empty() || !seen.insert(id) {
+                return None;
+            }
+            let byline = item
+                .pointer("/longBylineText/runs")
+                .or_else(|| item.pointer("/shortBylineText/runs"));
+            let album = byline.and_then(Value::as_array).and_then(|runs| {
+                runs.iter().find_map(|run| {
+                    let id = run
+                        .pointer("/navigationEndpoint/browseEndpoint/browseId")?
+                        .as_str()?;
+                    id.starts_with("MPRE")
+                        .then(|| run.get("text")?.as_str())
+                        .flatten()
+                        .map(str::to_owned)
+                })
+            });
+            Some(Track {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                artist: artist_name(byline).to_owned(),
+                album,
+                artwork: item
+                    .pointer("/thumbnail/thumbnails")
+                    .and_then(Value::as_array)
+                    .and_then(|images| images.last())
+                    .and_then(|image| image["url"].as_str())
+                    .map(str::to_owned),
+                duration_ms: item
+                    .pointer("/lengthText/runs/0/text")
+                    .or_else(|| item.pointer("/lengthText/simpleText"))
+                    .and_then(Value::as_str)
+                    .and_then(parse_duration),
+            })
+        })
+        .collect()
+}
+
 pub fn explore(agent: &ureq::Agent, id: &str) -> Result<Vec<Section>, String> {
     if !valid_browse_id(id) {
         return Err("Invalid YouTube browse ID.".into());
@@ -452,6 +545,37 @@ pub fn valid_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn radio_skips_seed_invalid_rows_and_duplicate_ids() {
+        let row = |id: &str| {
+            json!({
+                "videoId": id,
+                "title": {"runs":[{"text":"Track title"}]},
+                "shortBylineText":{"runs":[{"text":"Artist name"}]},
+                "lengthText":{"runs":[{"text":"3:15"}]}
+            })
+        };
+        let rows = [
+            json!({"playlistPanelVideoRenderer": row("01234567890")}),
+            json!({"playlistPanelVideoWrapperRenderer":{"primaryRenderer":{"playlistPanelVideoRenderer":row("ABCDEFGHIJK")}}}),
+            json!({"playlistPanelVideoRenderer": row("ABCDEFGHIJK")}),
+            json!({"playlistPanelVideoRenderer": row("invalid")}),
+        ];
+        let tracks = radio_tracks(&rows, "01234567890");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "ABCDEFGHIJK");
+        assert_eq!(tracks[0].duration_ms, Some(195_000));
+    }
+
+    #[test]
+    #[ignore = "requires live access to YouTube Music"]
+    fn live_radio_fetches_recommendations_for_a_track() {
+        let seed = "4y33h81phKU";
+        let tracks = radio(&client(), seed).unwrap();
+        assert!(tracks.len() >= 2);
+        assert!(tracks.iter().all(|track| track.id != seed));
+    }
+
     use super::*;
 
     #[test]

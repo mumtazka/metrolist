@@ -126,6 +126,11 @@ pub fn icon(painter: &egui::Painter, center: egui::Pos2, name: &str, color: Colo
             painter.circle_stroke(point(-1.5, -1.5), 4.5, stroke);
             line(point(2., 2.), point(6., 6.));
         }
+        "‹" | "›" => {
+            let direction = if name == "‹" { 1.0 } else { -1.0 };
+            line(point(2.5 * direction, -5.5), point(-3.0 * direction, 0.0));
+            line(point(-3.0 * direction, 0.0), point(2.5 * direction, 5.5));
+        }
         "←" | "→" => {
             let d = if name == "←" { 1.0 } else { -1.0 };
             line(point(-6. * d, 0.), point(6. * d, 0.));
@@ -252,6 +257,56 @@ pub fn icon(painter: &egui::Painter, center: egui::Pos2, name: &str, color: Colo
             line(point(0.0, -5.0), point(0.0, 6.0));
             line(point(-3.0, 6.0), point(3.0, 6.0));
         }
+        "record" => {
+            painter.circle_stroke(point(0., 0.), 7.5, stroke);
+            painter.circle_filled(point(0., 0.), 2.0, color);
+            painter.circle_stroke(
+                point(0., 0.),
+                4.5,
+                Stroke::new(1.0_f32, color.gamma_multiply(0.65)),
+            );
+        }
+        "note" => {
+            painter.add(egui::Shape::ellipse_filled(
+                point(-3.5, 4.5),
+                Vec2::new(3.6, 2.7),
+                color,
+            ));
+            painter.rect_filled(
+                egui::Rect::from_min_max(point(-1.4, -8.), point(1.3, 5.)),
+                1,
+                color,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(point(0., -8.), point(6., -4.9)),
+                1,
+                color,
+            );
+        }
+        "spectrum" => {
+            for (x, h) in [(-6., 3.), (-3., 6.), (0., 8.), (3., 5.), (6., 3.)] {
+                line(point(x, -h), point(x, h));
+            }
+        }
+        "mini-player" | "storage" => {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(point(-8., -6.), point(8., 6.)),
+                2,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            if name == "mini-player" {
+                painter.rect_filled(
+                    egui::Rect::from_min_max(point(1., 0.), point(6., 4.)),
+                    1,
+                    color,
+                );
+            } else {
+                line(point(-7., 0.), point(7., 0.));
+                painter.circle_filled(point(-4., -3.), 0.9, color);
+                painter.circle_filled(point(-4., 3.), 0.9, color);
+            }
+        }
         "lyrics" => {
             painter.rect_filled(
                 egui::Rect::from_min_max(point(-2.5, -7.), point(2.5, 2.)),
@@ -290,17 +345,44 @@ pub fn icon(painter: &egui::Painter, center: egui::Pos2, name: &str, color: Colo
                 stroke,
             ));
         }
-        "⌂" => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![point(-8., -1.), point(0., -8.), point(8., -1.)],
-                color,
-                Stroke::NONE,
-            ));
-            painter.rect_filled(
-                egui::Rect::from_min_max(point(-6., -1.), point(6., 7.)),
-                1,
-                color,
-            );
+        "playlist-add" => {
+            for y in [-5., 0., 5.] {
+                line(point(-8., y), point(0., y));
+            }
+            line(point(2., 1.), point(9., 1.));
+            line(point(5.5, -2.5), point(5.5, 4.5));
+        }
+        "⌂" | "home-outline" => {
+            let roof = [point(-8., -1.5), point(0., -8.), point(8., -1.5)];
+            if name == "⌂" {
+                painter.add(egui::Shape::convex_polygon(
+                    vec![roof[0], roof[1], roof[2], point(8., 2.), point(-8., 2.)],
+                    color,
+                    Stroke::NONE,
+                ));
+                for (left, right) in [(-8., -2.5), (2.5, 8.)] {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(point(left, 1.), point(right, 8.)),
+                        1,
+                        color,
+                    );
+                }
+            } else {
+                painter.add(egui::Shape::closed_line(
+                    vec![
+                        roof[0],
+                        roof[1],
+                        roof[2],
+                        point(8., 8.),
+                        point(2.5, 8.),
+                        point(2.5, 2.),
+                        point(-2.5, 2.),
+                        point(-2.5, 8.),
+                        point(-8., 8.),
+                    ],
+                    stroke,
+                ));
+            }
         }
         "↓" => {
             line(point(0., -7.), point(0., 4.));
@@ -509,14 +591,30 @@ pub fn transport_slider(
             )
         })
         .inner;
-    // egui's drag-only slider can skip a press and release delivered in the same frame.
+    // Clicks, drags and the time tooltip use the same pixel-to-time mapping.
     let click = enabled
         && response.contains_pointer()
         && ui.input(|input| input.pointer.button_clicked(egui::PointerButton::Primary));
-    if click && let Some(pointer) = ui.input(|input| input.pointer.interact_pos()) {
-        let ratio = ((pointer.x - response.rect.left()) / response.rect.width()).clamp(0.0, 1.0);
-        setting = f64::from(ratio) * safe_max;
+    let pointer = ui.input(|input| input.pointer.interact_pos());
+    let range = response.rect.x_range().shrink(2.0);
+    let value_at = |x| f64::from(egui::remap_clamp(x, range, 0.0..=1.0)) * safe_max;
+    if (click || (on_release && enabled && (response.dragged() || response.drag_stopped())))
+        && let Some(pointer) = pointer
+    {
+        setting = value_at(pointer.x);
         response.request_focus();
+    }
+    if on_release
+        && enabled
+        && (response.hovered() || response.dragged())
+        && let Some(pointer) = pointer
+    {
+        let anchor = egui::pos2(pointer.x.clamp(range.min, range.max), response.rect.top());
+        let mut tooltip =
+            egui::Tooltip::always_open(ui.ctx().clone(), response.layer_id, response.id, anchor)
+                .width(88.0);
+        tooltip.popup = tooltip.popup.align(egui::RectAlign::TOP);
+        tooltip.show(|ui| ui.label(crate::format_time(value_at(pointer.x))));
     }
     response.widget_info(|| egui::WidgetInfo::slider(enabled, setting, label));
 
@@ -731,24 +829,25 @@ pub fn playlist_field(
 
 pub fn playlist_card(
     ui: &mut Ui,
-    glyph: &str,
     title: &str,
     subtitle: &str,
+    artwork: impl FnOnce(&mut Ui, egui::Rect),
     action: impl FnOnce(&mut Ui),
 ) {
     let p = theme::palette(ui.ctx());
     Frame::new()
         .fill(p.highest)
-        .corner_radius(12)
-        .inner_margin(egui::Margin::symmetric(10, 7))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
-                icon(ui.painter(), rect.center(), glyph, p.primary);
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(36.0), egui::Sense::hover());
+                artwork(ui, rect);
+                ui.add_space(4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     action(ui);
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.allocate_space(egui::vec2(ui.available_width(), 0.0));
+                        ui.set_width(ui.available_width());
                         ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
                         ui.add(
                             egui::Label::new(RichText::new(subtitle).color(p.muted).size(12.0))
@@ -765,9 +864,23 @@ pub fn action(ui: &mut Ui, icon_name: &str, label: &str) -> egui::Response {
 }
 
 pub fn icon_button(ui: &mut Ui, name: &str, label: &str, enabled: bool) -> egui::Response {
+    sized_icon_button(ui, name, label, enabled, 36.0)
+}
+
+pub fn track_button(ui: &mut Ui, icon: &str, label: &str, enabled: bool) -> egui::Response {
+    sized_icon_button(ui, icon, label, enabled, 28.0)
+}
+
+fn sized_icon_button(
+    ui: &mut Ui,
+    name: &str,
+    label: &str,
+    enabled: bool,
+    size: f32,
+) -> egui::Response {
     let p = theme::palette(ui.ctx());
     let (rect, response) = ui.allocate_exact_size(
-        Vec2::splat(36.0),
+        Vec2::splat(size),
         if enabled {
             Sense::click()
         } else {
@@ -775,7 +888,7 @@ pub fn icon_button(ui: &mut Ui, name: &str, label: &str, enabled: bool) -> egui:
         },
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    if enabled && response.hovered() {
+    if enabled && (response.hovered() || response.has_focus()) {
         ui.painter().rect_filled(rect, 8, p.high);
     }
     icon(
@@ -791,16 +904,53 @@ pub fn icon_button(ui: &mut Ui, name: &str, label: &str, enabled: bool) -> egui:
     response.on_hover_text(label)
 }
 
-pub fn brand(ui: &mut Ui) -> bool {
+pub fn header_button(
+    ui: &mut Ui,
+    icon_name: &str,
+    label: &str,
+    enabled: bool,
+    active: bool,
+) -> bool {
     let p = theme::palette(ui.ctx());
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(124.0, 38.0), Sense::click());
+    let size = if icon_name == "⌂" { 40.0 } else { 34.0 };
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(size),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Metrolist Home")
+        egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, active, label)
     });
+    if active || (enabled && (response.hovered() || response.has_focus())) {
+        ui.painter()
+            .rect_filled(rect, 12, if active { p.selected } else { p.high });
+    }
+    let color = if active {
+        p.primary
+    } else if enabled {
+        p.text
+    } else {
+        p.muted.gamma_multiply(0.38)
+    };
+    let glyph = if icon_name == "⌂" && !active {
+        "home-outline"
+    } else {
+        icon_name
+    };
+    icon(ui.painter(), rect.center(), glyph, color);
+    response.on_hover_text(label).clicked()
+}
+
+pub fn brand(ui: &mut Ui) {
+    let p = theme::palette(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(124.0, 38.0), Sense::hover());
     let badge =
         egui::Rect::from_center_size(rect.left_center() + Vec2::new(18.0, 0.0), Vec2::splat(29.0));
     ui.painter().rect_filled(badge, 7, p.primary);
-    icon(ui.painter(), badge.center(), "♫", p.on_primary);
+    icon(ui.painter(), badge.center(), "note", p.on_primary);
     ui.painter().text(
         rect.left_center() + Vec2::new(42.0, 0.0),
         egui::Align2::LEFT_CENTER,
@@ -808,7 +958,6 @@ pub fn brand(ui: &mut Ui) -> bool {
         FontId::new(17.0, bold_family()),
         p.text,
     );
-    response.clicked()
 }
 
 pub fn nav(ui: &mut Ui, icon: &str, label: &str, selected: bool, compact: bool) -> bool {
@@ -1260,6 +1409,17 @@ pub fn playlist_row(
     detail: &str,
     selected: bool,
 ) -> bool {
+    playlist_row_with_cover(ui, icon_name, title, detail, selected, None)
+}
+
+pub fn playlist_row_with_cover(
+    ui: &mut Ui,
+    icon_name: &str,
+    title: &str,
+    detail: &str,
+    selected: bool,
+    image: Option<&egui::TextureHandle>,
+) -> bool {
     let p = theme::palette(ui.ctx());
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 60.0), Sense::click());
@@ -1285,7 +1445,11 @@ pub fn playlist_row(
         Stroke::new(1.0_f32, p.outline_variant.gamma_multiply(0.4)),
         egui::StrokeKind::Inside,
     );
-    icon(ui.painter(), badge.center(), icon_name, p.primary);
+    if let Some(image) = image {
+        rounded_artwork(ui, badge, image, 8);
+    } else {
+        icon(ui.painter(), badge.center(), icon_name, p.primary);
+    }
     let align = egui::Align2::LEFT_CENTER;
     let label = ui.painter().with_clip_rect(egui::Rect::from_min_max(
         rect.min + egui::vec2(70.0, 0.0),
@@ -1306,6 +1470,62 @@ pub fn playlist_row(
         p.muted,
     );
     response.on_hover_text(title).clicked()
+}
+
+pub fn settings_slider(
+    ui: &mut Ui,
+    title: &str,
+    value: &mut f64,
+    min: f64,
+    max: f64,
+    unit: &str,
+) -> bool {
+    let p = theme::palette(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(16.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(format!("{value:.0}{unit}")).color(p.muted));
+        });
+    });
+    ui.add_space(8.0);
+    let mut relative = *value - min;
+    if transport_slider(
+        ui,
+        title,
+        &mut relative,
+        max - min,
+        ui.available_width(),
+        false,
+    ) {
+        *value = (min + relative).round();
+        return true;
+    }
+    false
+}
+
+pub fn settings_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
+    let p = theme::palette(ui.ctx());
+    let text = if selected {
+        format!("✓  {label}")
+    } else {
+        label.to_owned()
+    };
+    ui.add(
+        egui::Button::new(RichText::new(text).color(if selected { p.primary } else { p.text }))
+            .selected(selected)
+            .fill(if selected { p.selected } else { p.low })
+            .stroke(Stroke::new(
+                1.0_f32,
+                if selected {
+                    p.primary
+                } else {
+                    p.outline_variant
+                },
+            ))
+            .corner_radius(12)
+            .min_size(egui::vec2(84.0, 34.0)),
+    )
+    .clicked()
 }
 
 pub fn settings_card(ui: &mut Ui, index: usize, total: usize, render: impl FnOnce(&mut Ui)) {
