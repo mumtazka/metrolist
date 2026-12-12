@@ -1,0 +1,853 @@
+use crate::{catalog::Track, studio};
+use eframe::egui::{self, Color32, RichText};
+use serde::Deserialize;
+use std::io::Read;
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct LyricsResponse {
+    track_name: Option<String>,
+    artist_name: Option<String>,
+    album_name: Option<String>,
+    duration: Option<f64>,
+    instrumental: Option<bool>,
+    synced_lyrics: Option<String>,
+    plain_lyrics: Option<String>,
+    lyricsfile: serde_json::Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookupError {
+    Missing,
+    Instrumental,
+    RateLimited,
+    Unavailable,
+    InvalidResponse,
+}
+
+impl std::fmt::Display for LookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "No matching lyrics found on LRCLIB.",
+            Self::Instrumental => "LRCLIB marks this recording as instrumental.",
+            Self::RateLimited => "LRCLIB is rate limiting requests. Try again later.",
+            Self::Unavailable => "Could not reach LRCLIB. Try again.",
+            Self::InvalidResponse => "LRCLIB returned an unexpected response. Try again.",
+        })
+    }
+}
+
+pub enum Lyrics {
+    Synced(std::sync::Arc<[Line]>),
+    Plain(String),
+}
+
+pub fn load(
+    agent: &ureq::Agent,
+    track: &Track,
+    duration: Option<f64>,
+) -> Result<Lyrics, LookupError> {
+    let request = |endpoint: &str| {
+        agent
+            .get(&format!("https://lrclib.net/api/{endpoint}"))
+            .set(
+                "User-Agent",
+                concat!(
+                    "Metrolist Desktop/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (https://github.com/mumtazka/metrolist)"
+                ),
+            )
+            .set("Accept", "application/json")
+    };
+    let duration = duration
+        .or_else(|| track.duration_ms.map(|ms| ms as f64 / 1000.0))
+        .filter(|seconds| (1.0..=3600.0).contains(seconds));
+    let mut track = track.clone();
+    clean_video_metadata(&mut track);
+    let signature = |endpoint, artist: &str| {
+        request(endpoint)
+            .query("track_name", &track.title)
+            .query("artist_name", artist)
+    };
+    let exact = duration.map(|seconds| {
+        let mut request =
+            signature("get-cached", &track.artist).query("duration", &seconds.to_string());
+        if let Some(album) = &track.album {
+            request = request.query("album_name", album);
+        }
+        decode::<LyricsResponse>(request).and_then(into_lyrics)
+    });
+    if exact
+        .as_ref()
+        .is_some_and(|result| result.as_ref().is_ok_and(Lyrics::has_words))
+    {
+        return exact.expect("word-synced result");
+    }
+    let search = |artist: &str| {
+        decode(signature("search", artist)).and_then(|candidates| {
+            select_record(candidates, &track, duration).ok_or(LookupError::Missing)
+        })
+    };
+    let mut search_result = search(&track.artist);
+    if let Some((lead, _)) = track.artist.split_once(',')
+        && search_result
+            .as_ref()
+            .is_err_and(|error| *error == LookupError::Missing)
+    {
+        search_result = search(lead.trim());
+    }
+    match (exact, search_result) {
+        (_, Ok(lyrics)) if lyrics.has_words() => Ok(lyrics),
+        (Some(Ok(lyrics @ Lyrics::Synced(_))), _) => Ok(lyrics),
+        (_, Ok(lyrics @ Lyrics::Synced(_))) => Ok(lyrics),
+        (Some(Ok(lyrics)), _) | (_, Ok(lyrics)) => Ok(lyrics),
+        (Some(Err(LookupError::Instrumental)), _) => Err(LookupError::Instrumental),
+        (_, Err(LookupError::Missing)) => {
+            let candidates = decode(request("search").query("q", &track.title))?;
+            select_record(candidates, &track, duration).ok_or(LookupError::Missing)
+        }
+        (_, Err(error)) => Err(error),
+    }
+}
+
+fn clean_video_metadata(track: &mut Track) {
+    let title = track.title.trim();
+    let without_label = [
+        " (official music video)",
+        " (official video)",
+        " (official audio)",
+        " (lyric video)",
+        " (lyrics)",
+        " [official music video]",
+        " [official audio]",
+        " [lyrics]",
+        " - official music video",
+        " - official audio",
+    ]
+    .into_iter()
+    .find_map(|suffix| {
+        let prefix = title.get(..title.len().checked_sub(suffix.len())?)?;
+        title[prefix.len()..]
+            .eq_ignore_ascii_case(suffix)
+            .then_some(prefix.trim())
+    })
+    .unwrap_or(title);
+    let artist = track.artist.trim();
+    let clean_artist = artist
+        .strip_suffix(" - Topic")
+        .or_else(|| artist.strip_suffix("VEVO"));
+    if (clean_artist.is_some() || artist.is_empty())
+        && let Some((by, name)) = without_label.split_once(" - ")
+        && !by.trim().is_empty()
+        && !name.trim().is_empty()
+    {
+        track.artist = by.trim().to_owned();
+        track.title = name.trim().to_owned();
+    } else {
+        track.title = without_label.to_owned();
+        if let Some(artist) = clean_artist {
+            track.artist = artist.trim().to_owned();
+        }
+    }
+}
+
+impl Lyrics {
+    fn has_words(&self) -> bool {
+        matches!(self, Self::Synced(lines) if lines.iter().any(|line| !line.words.is_empty()))
+    }
+
+    fn quality(&self) -> u8 {
+        if self.has_words() {
+            3
+        } else if matches!(self, Self::Synced(_)) {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+fn select_record(
+    candidates: Vec<serde_json::Value>,
+    track: &Track,
+    duration: Option<f64>,
+) -> Option<Lyrics> {
+    let normalized = |text: &str| {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let title = normalized(&track.title);
+    let artist = normalized(&track.artist);
+    let lead = normalized(track.artist.split(',').next().unwrap_or_default());
+    let album = track.album.as_deref().map(normalized);
+    candidates
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<LyricsResponse>(value).ok())
+        .filter_map(|record| {
+            if normalized(record.track_name.as_deref()?) != title {
+                return None;
+            }
+            let by = normalized(record.artist_name.as_deref()?);
+            let artist_score = if !artist.is_empty() && by == artist {
+                0.0
+            } else if !lead.is_empty() && (by == lead || (lead.len() >= 4 && by.starts_with(&lead)))
+            {
+                4.0
+            } else {
+                return None;
+            };
+            let difference = match (duration, record.duration.filter(|value| *value > 0.0)) {
+                (Some(wanted), Some(actual)) if (wanted - actual).abs() > 12.0 => return None,
+                (Some(wanted), Some(actual)) => (wanted - actual).abs(),
+                (Some(_), None) => 15.0,
+                _ => 0.0,
+            };
+            let same_album = record
+                .album_name
+                .as_deref()
+                .map(normalized)
+                .zip(album.as_ref())
+                .is_some_and(|(actual, wanted)| actual == *wanted);
+            let lyrics = into_lyrics(record).ok()?;
+            let timing_score = match (lyrics.quality(), difference) {
+                (3, 0.0..=5.0) => -6.0,
+                (2 | 3, _) => 0.0,
+                _ => 2.0,
+            };
+            let album_score = if same_album { -1.0 } else { 0.0 };
+            Some((
+                difference + artist_score + timing_score + album_score,
+                lyrics,
+            ))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, lyrics)| lyrics)
+}
+
+fn into_lyrics(record: LyricsResponse) -> Result<Lyrics, LookupError> {
+    if record.instrumental == Some(true) {
+        return Err(LookupError::Instrumental);
+    }
+    let mut file_lines = record
+        .lyricsfile
+        .as_str()
+        .map_or_else(Vec::new, parse_lyricsfile);
+    if file_lines.iter().any(|line| !line.words.is_empty()) {
+        return Ok(Lyrics::Synced(file_lines.into()));
+    }
+    if let Some(synced) = record.synced_lyrics {
+        let lines = parse_lrc(&synced);
+        if !lines.is_empty()
+            && (file_lines.is_empty() || lines.iter().any(|line| !line.words.is_empty()))
+        {
+            file_lines = lines;
+        }
+    }
+    if !file_lines.is_empty() {
+        return Ok(Lyrics::Synced(file_lines.into()));
+    }
+    record
+        .plain_lyrics
+        .filter(|text| !text.trim().is_empty())
+        .map(Lyrics::Plain)
+        .ok_or(LookupError::Missing)
+}
+
+#[derive(Deserialize)]
+struct Lyricsfile {
+    lines: Vec<FileLine>,
+}
+
+#[derive(Deserialize)]
+struct FileLine {
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    text: String,
+    words: Option<Vec<FileWord>>,
+}
+
+#[derive(Deserialize)]
+struct FileWord {
+    start_ms: u64,
+    end_ms: Option<u64>,
+    text: String,
+}
+
+fn parse_lyricsfile(source: &str) -> Vec<Line> {
+    let Ok(file) = serde_yaml_ng::from_str::<Lyricsfile>(source) else {
+        return Vec::new();
+    };
+    let seconds = |ms| ms as f64 / 1000.0;
+    let mut lines = file
+        .lines
+        .into_iter()
+        .filter_map(|line| {
+            let time = seconds(line.start_ms?);
+            let words = line
+                .words
+                .unwrap_or_default()
+                .into_iter()
+                .map(|word| Word {
+                    start: seconds(word.start_ms),
+                    end: word.end_ms.map(seconds),
+                    text: word.text,
+                })
+                .collect();
+            Some(Line {
+                time,
+                end: line.end_ms.map(seconds),
+                text: line.text,
+                words,
+            })
+        })
+        .collect::<Vec<_>>();
+    prepare_lines(&mut lines);
+    lines
+}
+
+fn decode<T: serde::de::DeserializeOwned>(request: ureq::Request) -> Result<T, LookupError> {
+    let response = request.call().map_err(|error| match error {
+        ureq::Error::Status(404, _) => LookupError::Missing,
+        ureq::Error::Status(429, _) => LookupError::RateLimited,
+        _ => LookupError::Unavailable,
+    })?;
+    if !response
+        .content_type()
+        .eq_ignore_ascii_case("application/json")
+    {
+        return Err(LookupError::InvalidResponse);
+    }
+    serde_json::from_reader(response.into_reader().take(4_000_000))
+        .map_err(|_| LookupError::InvalidResponse)
+}
+
+pub fn sync_offset(lines: &[Line], position: f64, offset: f64) -> f64 {
+    let index = lines
+        .partition_point(|line| line.time <= position + offset)
+        .saturating_sub(1);
+    lines
+        .get(index)
+        .map_or(offset, |line| (line.time - position).clamp(-5.0, 5.0))
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Line {
+    pub time: f64,
+    end: Option<f64>,
+    pub text: String,
+    pub words: Vec<Word>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Word {
+    pub start: f64,
+    pub end: Option<f64>,
+    pub text: String,
+}
+
+pub fn active_line(lines: &[Line], position: f64) -> Option<usize> {
+    lines
+        .partition_point(|line| line.time <= position)
+        .checked_sub(1)
+}
+
+pub fn active_word(line: &Line, position: f64) -> Option<usize> {
+    let i = line
+        .words
+        .partition_point(|word| word.start <= position)
+        .checked_sub(1)?;
+    line.words[i]
+        .end
+        .is_none_or(|end| position < end)
+        .then_some(i)
+}
+
+fn prepare_lines(lines: &mut [Line]) {
+    lines.sort_by(|a, b| a.time.total_cmp(&b.time));
+    for i in 0..lines.len() {
+        let next_line = lines.get(i + 1).map(|line| line.time);
+        let line = &mut lines[i];
+        line.words.sort_by(|a, b| a.start.total_cmp(&b.start));
+        for j in 0..line.words.len() {
+            let next = line.words.get(j + 1).map(|word| word.start);
+            let word = &mut line.words[j];
+            word.end = word
+                .end
+                .filter(|end| *end > word.start)
+                .or(next)
+                .or(line.end)
+                .or(next_line)
+                .filter(|end| *end > word.start);
+        }
+    }
+}
+
+fn timestamp(tag: &str) -> Option<f64> {
+    let (minutes, seconds) = tag.split_once(':')?;
+    let minutes: u32 = minutes.parse().ok()?;
+    let seconds: f64 = seconds.parse().ok()?;
+    (0.0..60.0)
+        .contains(&seconds)
+        .then_some(f64::from(minutes) * 60.0 + seconds)
+}
+
+fn parse_lrc(source: &str) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let offset = source
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("[offset:")?
+                .strip_suffix(']')?
+                .trim()
+                .parse::<i32>()
+                .ok()
+        })
+        .map_or(0.0, |ms| f64::from(ms) / 1000.0);
+    for line in source.lines() {
+        let mut rest = line.trim_start().trim_start_matches('\u{feff}');
+        let mut times = Vec::new();
+        while let Some((tag, text)) = rest.strip_prefix('[').and_then(|line| line.split_once(']')) {
+            let Some(time) = timestamp(tag) else { break };
+            times.push(time);
+            rest = text;
+        }
+        if times.is_empty() {
+            continue;
+        }
+        let mut text = String::new();
+        let mut words: Vec<Word> = Vec::new();
+        while let Some((prefix, suffix)) = rest.split_once('<') {
+            let Some((tag, tail)) = suffix.split_once('>') else {
+                break;
+            };
+            let Some(time) = timestamp(tag) else { break };
+            text.push_str(prefix);
+            if let Some(word) = words.last_mut() {
+                word.text.push_str(prefix);
+                word.end = Some(time);
+            } else if !prefix.trim().is_empty() {
+                words.push(Word {
+                    start: times[0],
+                    end: Some(time),
+                    text: prefix.to_owned(),
+                });
+            }
+            words.push(Word {
+                start: time,
+                end: None,
+                text: String::new(),
+            });
+            rest = tail;
+        }
+        text.push_str(rest);
+        if let Some(word) = words.last_mut() {
+            word.text.push_str(rest);
+        }
+        words.retain(|word| !word.text.trim().is_empty());
+        let first = times[0];
+        for time in times {
+            let shift = time - first - offset;
+            lines.push(Line {
+                time: (time - offset).max(0.0),
+                end: None,
+                text: text.trim().to_owned(),
+                words: words
+                    .iter()
+                    .map(|word| Word {
+                        start: (word.start + shift).max(0.0),
+                        end: word.end.map(|end| (end + shift).max(0.0)),
+                        text: word.text.clone(),
+                    })
+                    .collect(),
+            });
+        }
+    }
+    prepare_lines(&mut lines);
+    lines
+}
+
+#[derive(Default)]
+pub struct ViewAction {
+    pub close: bool,
+    pub resync: bool,
+    pub seek: Option<f64>,
+}
+
+pub fn view(
+    ui: &mut egui::Ui,
+    result: Option<&Result<Lyrics, LookupError>>,
+    loading: bool,
+    song: &str,
+    artist: &str,
+    theme: Color32,
+    timing: (f64, f64),
+) -> ViewAction {
+    let (position, offset) = timing;
+    let mut action = ViewAction::default();
+    let rect = ui.max_rect();
+    let top = Color32::from_rgb(
+        (10.0 + theme.r() as f32 * 0.22).min(51.0) as u8,
+        (10.0 + theme.g() as f32 * 0.22).min(51.0) as u8,
+        (10.0 + theme.b() as f32 * 0.22).min(51.0) as u8,
+    );
+    let mut background = egui::Mesh::default();
+    let colors = [
+        top,
+        Color32::from_rgb(
+            (top.r() as f32 * 0.45) as u8,
+            (top.g() as f32 * 0.45) as u8,
+            (top.b() as f32 * 0.45) as u8,
+        ),
+        Color32::from_gray(14),
+    ];
+    for (index, color) in colors.into_iter().enumerate() {
+        let y = rect.top() + rect.height() * index as f32 / 2.0;
+        background.colored_vertex(egui::pos2(rect.left(), y), color);
+        background.colored_vertex(egui::pos2(rect.right(), y), color);
+    }
+    background
+        .indices
+        .extend([0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5]);
+    ui.painter().add(background);
+
+    let has_sync = matches!(result, Some(Ok(Lyrics::Synced(_))));
+    let header = rect.shrink2(egui::vec2(24.0, 16.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(header), |ui| {
+        ui.horizontal(|ui| {
+            if has_sync {
+                action.resync = mode_button(ui, "repeat", "Sync lyrics");
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                action.close = mode_button(ui, "×", "Close lyrics");
+            });
+        });
+    });
+    let mut content = rect.shrink2(egui::vec2(56.0_f32.min(rect.width() * 0.12), 0.0));
+    content.min.y = (content.min.y + 80.0).min(content.max.y);
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(content),
+        |ui| match result {
+            Some(Ok(Lyrics::Synced(lines))) => {
+                let time = position + offset;
+                let index = active_line(lines, time);
+                let follow = ui.id().with(("follow-lyrics", song, artist));
+                let previous = ui.data_mut(|data| {
+                    let previous = data.get_temp::<Option<usize>>(follow).flatten();
+                    data.insert_temp(follow, index);
+                    previous
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt((song, artist))
+                    .show(ui, |ui| {
+                        ui.set_width(content.width());
+                        for (i, line) in lines.iter().enumerate() {
+                            let current = index == Some(i);
+                            let alpha =
+                                ui.ctx()
+                                    .animate_bool_with_time(ui.id().with(i), current, 0.3);
+                            let text = if line.text.is_empty() {
+                                "♪"
+                            } else {
+                                &line.text
+                            };
+                            let size = 30.0 + 2.0 * alpha;
+                            let mut job = egui::text::LayoutJob::default();
+                            let mut append = |text, color| {
+                                job.append(
+                                    text,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: egui::FontId::new(size, studio::bold_family()),
+                                        line_height: Some(40.0 + 2.0 * alpha),
+                                        color,
+                                        ..Default::default()
+                                    },
+                                );
+                            };
+                            if current && !line.words.is_empty() {
+                                let active = active_word(line, time);
+                                for (i, word) in line.words.iter().enumerate() {
+                                    append(
+                                        &word.text,
+                                        if active == Some(i) {
+                                            Color32::WHITE
+                                        } else if word.start <= time {
+                                            theme
+                                        } else {
+                                            Color32::from_gray(165)
+                                        },
+                                    );
+                                }
+                            } else {
+                                append(text, Color32::WHITE.gamma_multiply(0.38 + 0.62 * alpha));
+                            }
+                            let response =
+                                ui.add(egui::Label::new(job).wrap().sense(egui::Sense::click()));
+                            if response.clicked() {
+                                action.seek = Some(line.time);
+                            }
+                            if current && (previous != index || action.resync) {
+                                ui.scroll_to_rect(
+                                    response
+                                        .rect
+                                        .translate(egui::vec2(0.0, content.height() * 0.14)),
+                                    Some(egui::Align::Center),
+                                );
+                            }
+                            ui.add_space(20.0);
+                        }
+                        attribution(ui);
+                        ui.add_space(content.height() * 0.60);
+                    });
+            }
+            Some(Ok(Lyrics::Plain(text))) => {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_width(content.width());
+                    for line in text.lines() {
+                        ui.label(
+                            RichText::new(line)
+                                .family(studio::bold_family())
+                                .size(30.0)
+                                .color(Color32::from_gray(204)),
+                        );
+                        ui.add_space(20.0);
+                    }
+                    attribution(ui);
+                });
+            }
+            _ => {
+                ui.with_layout(
+                    egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                    |ui| {
+                        ui.vertical_centered(|ui| {
+                            if result.is_none() && loading {
+                                ui.add(egui::Spinner::new().size(36.0));
+                                ui.label(
+                                    RichText::new("Loading lyrics…").color(Color32::from_gray(180)),
+                                );
+                            } else {
+                                let (badge, _) = ui.allocate_exact_size(
+                                    egui::Vec2::splat(72.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(
+                                    badge.center(),
+                                    36.0,
+                                    Color32::from_white_alpha(20),
+                                );
+                                studio::icon(
+                                    ui.painter(),
+                                    badge.center(),
+                                    "lyrics",
+                                    Color32::from_gray(160),
+                                );
+                                ui.add_space(20.0);
+                                ui.label(
+                                    RichText::new(match result {
+                                        Some(Err(LookupError::Missing)) => "No lyrics found",
+                                        Some(Err(LookupError::Instrumental)) => {
+                                            "Instrumental track"
+                                        }
+                                        Some(Err(_)) => "Couldn't load lyrics",
+                                        _ => "Track info unavailable",
+                                    })
+                                    .size(22.0)
+                                    .family(studio::bold_family())
+                                    .color(Color32::from_gray(225)),
+                                );
+                                if let Some(Err(error)) = result {
+                                    ui.label(
+                                        RichText::new(error.to_string())
+                                            .color(Color32::from_gray(160)),
+                                    );
+                                    if !matches!(
+                                        error,
+                                        LookupError::Missing | LookupError::Instrumental
+                                    ) && ui.button("Retry").clicked()
+                                    {
+                                        action.resync = true;
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(format!("{song} • {artist}"))
+                                        .color(Color32::from_gray(160)),
+                                );
+                            }
+                        });
+                    },
+                );
+            }
+        },
+    );
+    action
+}
+
+fn mode_button(ui: &mut egui::Ui, icon: &str, label: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(38.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let fill = if response.hovered() || response.has_focus() {
+        Color32::from_white_alpha(42)
+    } else {
+        Color32::from_black_alpha(90)
+    };
+    ui.painter().circle_filled(rect.center(), 19.0, fill);
+    studio::icon(ui.painter(), rect.center(), icon, Color32::WHITE);
+    response.on_hover_text(label).clicked()
+}
+
+fn attribution(ui: &mut egui::Ui) {
+    ui.add_space(35.0);
+    ui.label(RichText::new("Lyrics provided by LRCLIB").color(Color32::from_gray(145)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn repeated_lrc_timestamps_and_word_timings_survive() {
+        let lines = parse_lrc(
+            "[ar:Example]\n[00:08.4][00:10.60] Two\n[00:01.99]<00:01.99>One <00:02.5>word\n[00:NaN] Bad",
+        );
+        assert_eq!(
+            lines.iter().map(|line| line.time).collect::<Vec<_>>(),
+            [1.99, 8.4, 10.6]
+        );
+        assert_eq!(lines[0].text, "One word");
+        assert_eq!(active_word(&lines[0], 2.49), Some(0));
+        assert_eq!(active_word(&lines[0], 2.50), Some(1));
+        assert!((sync_offset(&lines, 2.0, 0.35) + 0.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lyricsfile_words_and_fallback_lines_follow_forward_and_backward_seeks() {
+        let record: LyricsResponse = serde_json::from_value(json!({
+            "lyricsfile": "version: '1.0'
+lines:
+  - text: First word
+    start_ms: 1200
+    words:
+      - text: 'First '
+        start_ms: 1200
+        end_ms: 1480
+      - text: word
+        start_ms: 1600
+  - text: Second line
+    start_ms: 2400
+",
+            "syncedLyrics": "[00:00.00] Ignore this fallback"
+        }))
+        .unwrap();
+        let Lyrics::Synced(lines) = into_lyrics(record).unwrap() else {
+            panic!("expected synced lyrics")
+        };
+        assert_eq!(active_line(&lines, 1.19), None);
+        assert_eq!(active_line(&lines, 2.40), Some(1));
+        assert!(lines[1].words.is_empty());
+        assert_eq!(active_line(&lines, 1.61), Some(0));
+        assert_eq!(active_word(&lines[0], 1.61), Some(1));
+        assert_eq!(active_word(&lines[0], 1.48), None);
+        assert_eq!(active_word(&lines[0], 1.47), Some(0));
+        assert_eq!(active_word(&lines[0], 2.40), None);
+    }
+
+    #[test]
+    #[ignore = "requires network access to LRCLIB"]
+    fn live_lrclib_returns_word_sync_for_nod_krai() {
+        let track = Track {
+            id: String::new(),
+            title: "Nod-Krai".into(),
+            artist: "HOYO-MiX, AURORA".into(),
+            album: None,
+            duration_ms: Some(260_000),
+            artwork: None,
+        };
+        let lyrics = load(&crate::catalog::client(), &track, Some(260.0)).unwrap();
+        assert!(lyrics.has_words());
+    }
+
+    #[test]
+    fn wallpaper_renders_and_moves_highlight_after_seek() {
+        use crate::wallpaper_lyrics::{Caption, draw};
+        let lines: std::sync::Arc<[Line]> = parse_lrc(
+            "[00:01.00] Previous
+[00:02.00]<00:02.00>First <00:03.00>second<00:04.00>
+[00:04.00] Next",
+        )
+        .into();
+        let at = |seconds| {
+            let mut pixels = vec![0; 520 * 128];
+            draw(
+                &mut pixels,
+                520,
+                Some(&Caption::new(lines.clone(), seconds, [127, 199, 230])),
+            );
+            pixels
+        };
+        let before = at(2.5);
+        assert!(before.iter().any(|&pixel| pixel != 0));
+        assert_eq!(before[0], 0);
+        assert_ne!(before, at(3.5));
+        assert_ne!(before, at(4.5));
+        assert_eq!(before, at(2.5));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a live Wayland session with layer-shell"]
+    fn native_wayland_lyrics_accepts_and_replaces_caption_frames() {
+        use crate::{
+            visualizer::{Placement, SurfaceFrame, Wallpaper},
+            wallpaper_lyrics::Caption,
+        };
+        let lines: std::sync::Arc<[Line]> =
+            parse_lrc("[00:00.00]<00:00.00>Test <00:01.00>lyrics").into();
+        let placement = Placement::Lyrics { x: 215, y: 264 };
+        let mut wallpaper = Wallpaper::open(placement).unwrap();
+        for time in [0.5, 1.5, 0.5] {
+            let frame = SurfaceFrame::lyrics(
+                placement,
+                Some(Caption::new(lines.clone(), time, [127, 199, 230])),
+            );
+            let mut mapped = false;
+            for _ in 0..20 {
+                mapped |= wallpaper.tick(frame.clone()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(mapped);
+        }
+    }
+
+    #[test]
+    fn tolerates_null_and_rejects_wrong_edits_and_artists() {
+        let track = Track {
+            id: "dQw4w9WgXcQ".into(),
+            title: "Nod-Krai".into(),
+            artist: "HOYO-MiX, AURORA".into(),
+            album: None,
+            duration_ms: None,
+            artwork: None,
+        };
+        let record = |artist: &str, duration: serde_json::Value, text: &str| {
+            json!({
+                "trackName": "Nod-Krai", "artistName": artist, "duration": duration,
+                "instrumental": null, "syncedLyrics": text, "lyricsfile": {"future": "schema"}
+            })
+        };
+        let records = vec![
+            record("HOYO-MiX, AURORA", json!(null), "[00:00.00] Unknown"),
+            record("Unrelated Artist", json!(260), "[00:00.00] Wrong artist"),
+            record("HOYO-MiX, AURORA", json!(4), "[00:00.00] Wrong edit"),
+            record("HOYO‐MiX & AURORA", json!(260), "[00:01.00] Expected"),
+        ];
+        let Lyrics::Synced(lines) = select_record(records, &track, Some(260.0)).unwrap() else {
+            panic!("expected timed lyrics")
+        };
+        assert_eq!(lines[0].text, "Expected");
+    }
+}

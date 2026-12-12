@@ -1,6 +1,6 @@
 # Metrolist Desktop
 
-Metrolist Desktop is a community-built YouTube Music client for desktop platforms, powered by Kotlin and Compose Multiplatform.
+Metrolist Desktop is a community-built YouTube Music client for desktop platforms. The native Rust application uses egui and libmpv. The original Kotlin/Compose application is available for features still being migrated.
 
 > **Unofficial project:** This repository is independent from the upstream Metrolist Android project. It is **not maintained, endorsed, or officially supported by Metrolist or MetrolistGroup**. Please do not report desktop issues to the upstream Android project.
 
@@ -24,7 +24,29 @@ shared/    Shared models, services, and application logic
 innertube/ YouTube Music API and data access layer
 ```
 
-## Getting started
+## Run Metrolist Desktop in Rust
+
+The Rust application includes a sectioned Home and Search, YouTube artist, album and playlist browsing, local playlists, offline downloads, a local audio library, playback queue, liked songs, in-app lyrics, a floating player, and Google OAuth for YouTube playlists. On first run it reads existing Kotlin playlists and download metadata. Cached shows audio saved automatically from eligible streams alongside the existing Kotlin cache. The Rust cache limit can be set in Settings. Listen Together remains available in the Kotlin build.
+
+In the Rust app, open **Settings → Desktop Playback Widgets → CAVA wallpaper visualizer** to draw the system audio spectrum behind app windows. Install `cava` on Linux or `cava.exe` on Windows and make it available on PATH. Linux requires a Wayland compositor with wlr-layer-shell support, such as Hyprland. Windows uses the Explorer wallpaper layer. The Linux settings can import bar dimensions, opacity and fullscreen behavior from End-4.
+
+Enable **Settings → Desktop Playback Widgets → Wallpaper lyrics** to show the previous, current, and next line on the desktop. The widget and in-app lyrics share Metrolist's playback clock and use LRCLIB word timings when available. Move the wallpaper lyrics by dragging them or by using the position preview in Settings. On End-4, the Linux settings can import the saved position and enable state.
+
+Run from the repository root:
+
+```sh
+cargo run --release --locked --manifest-path desktop-rust/Cargo.toml
+```
+
+Playback loads libmpv at runtime (`libmpv.so.2` on Linux or `mpv-2.dll` on Windows). Use a matching architecture and install `yt-dlp` on PATH for YouTube playback. Local audio can be opened by path or by dropping a file into the window.
+
+Use `Ctrl+K` (`⌘K` on macOS) to focus search and `Space` to play or pause when a text field is unfocused. The desktop media controls also expose play, pause, next, previous and stop. Open lyrics from the microphone button in the player bar. Clicking a timed line seeks to it. Lyrics use line timestamps from LRCLIB when available.
+
+For browser sign-in, point `METROLIST_GOOGLE_OAUTH_CONFIG` to your Google Desktop OAuth JSON or place it in `~/.metrolist/google-oauth-client.json`. Keep this file outside Git. The Google session is held in memory.
+
+Run unit tests with `cargo test --locked --manifest-path desktop-rust/Cargo.toml`. Add `-- --include-ignored` to also run the local audio test on a machine with libmpv installed.
+
+## Run the Kotlin desktop application
 
 ### Requirements
 
