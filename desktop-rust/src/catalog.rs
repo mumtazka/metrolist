@@ -118,22 +118,11 @@ fn radio_tracks(entries: &[Value], seed: &str) -> Vec<Track> {
             let byline = item
                 .pointer("/longBylineText/runs")
                 .or_else(|| item.pointer("/shortBylineText/runs"));
-            let album = byline.and_then(Value::as_array).and_then(|runs| {
-                runs.iter().find_map(|run| {
-                    let id = run
-                        .pointer("/navigationEndpoint/browseEndpoint/browseId")?
-                        .as_str()?;
-                    id.starts_with("MPRE")
-                        .then(|| run.get("text")?.as_str())
-                        .flatten()
-                        .map(str::to_owned)
-                })
-            });
             Some(Track {
                 id: id.to_owned(),
                 title: title.to_owned(),
                 artist: artist_name(byline).to_owned(),
-                album,
+                album: album_from_runs(byline),
                 artwork: item
                     .pointer("/thumbnail/thumbnails")
                     .and_then(Value::as_array)
@@ -395,16 +384,13 @@ fn parse_item(value: &Value) -> Option<Item> {
                 id: id.into(),
                 title: title.into(),
                 artist: artist_name(subtitle).into(),
-                album: subtitle.and_then(Value::as_array).and_then(|runs| {
-                    runs.iter().find_map(|run| {
-                        run.pointer("/navigationEndpoint/browseEndpoint/browseId")?.as_str()?
-                            .starts_with("MPRE").then(|| run.get("text")?.as_str()).flatten().map(str::to_owned)
-                    })
-                }),
+                album: album_from_runs(subtitle),
                 artwork,
                 duration_ms: item.pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
                     .and_then(Value::as_str)
-                    .and_then(parse_duration),
+                    .and_then(parse_duration)
+                    .or_else(|| subtitle?.as_array()?.iter().rev()
+                        .find_map(|run| run.get("text").and_then(Value::as_str).and_then(parse_duration))),
             }));
         }
 
@@ -498,6 +484,16 @@ fn collect(value: &Value, seen: &mut HashSet<String>, output: &mut Vec<Track>) {
         Value::Object(fields) => fields.values().for_each(|item| collect(item, seen, output)),
         _ => {}
     }
+}
+
+fn album_from_runs(runs: Option<&Value>) -> Option<String> {
+    runs?.as_array()?.iter().find_map(|run| {
+        let endpoint = run.pointer("/navigationEndpoint/browseEndpoint")?;
+        let is_album = endpoint["browseId"].as_str().is_some_and(|id| id.starts_with("MPRE"))
+            || endpoint.pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+                .and_then(Value::as_str) == Some("MUSIC_PAGE_TYPE_ALBUM");
+        is_album.then(|| run["text"].as_str()).flatten().map(str::to_owned)
+    })
 }
 
 fn artist_name(runs: Option<&Value>) -> &str {

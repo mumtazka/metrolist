@@ -10,6 +10,8 @@ type Handle = *mut c_void;
 type Command = unsafe extern "C" fn(Handle, *const *const c_char) -> c_int;
 type ReadProperty = unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int;
 type Free = unsafe extern "C" fn(*mut c_void);
+type ErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+type RequestLogs = unsafe extern "C" fn(Handle, *const c_char) -> c_int;
 type WaitEvent = unsafe extern "C" fn(Handle, c_double) -> *const Event;
 
 #[repr(C)]
@@ -26,11 +28,40 @@ struct EndFile {
     error: c_int,
 }
 
+#[repr(C)]
+struct LogMessage {
+    prefix: *const c_char,
+    level: *const c_char,
+    text: *const c_char,
+}
+
+fn playback_hint(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    if text.contains("not a bot") || text.contains("sign in to confirm") {
+        Some("YouTube requested sign-in verification.")
+    } else if text.contains("not found") && (text.contains("yt-dlp") || text.contains("youtube-dl"))
+    {
+        Some("yt-dlp was not found.")
+    } else if text.contains("403") && (text.contains("http") || text.contains("forbidden")) {
+        Some("The audio server denied this stream (HTTP 403).")
+    } else if text.contains("429") || text.contains("too many requests") {
+        Some("The audio server rate-limited the request.")
+    } else if text.contains("requested format is not available") {
+        Some("No matching audio format was available.")
+    } else if text.contains("timed out") || text.contains("network is unreachable") {
+        Some("The audio connection timed out or was unreachable.")
+    } else if text.contains("video unavailable") || text.contains("private video") {
+        Some("YouTube reported that this track is unavailable.")
+    } else {
+        None
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub enum PlaybackEvent {
     Playing,
     Finished,
-    Failed,
+    Failed(String),
     Unavailable(String),
     CommandError { message: String, loading: bool },
 }
@@ -252,6 +283,8 @@ struct NativePlayer {
     free: Free,
     destroy: Destroy,
     wait_event: WaitEvent,
+    error_string: ErrorString,
+    hint: Cell<Option<&'static str>>,
     _library: libloading::Library,
 }
 
@@ -291,6 +324,12 @@ impl NativePlayer {
             let wait_event = *library
                 .get::<WaitEvent>(b"mpv_wait_event")
                 .map_err(|e| e.to_string())?;
+            let error_string = *library
+                .get::<ErrorString>(b"mpv_error_string")
+                .map_err(|e| e.to_string())?;
+            let request_logs = *library
+                .get::<RequestLogs>(b"mpv_request_log_messages")
+                .map_err(|e| e.to_string())?;
             let destroy = *library
                 .get::<Destroy>(b"mpv_terminate_destroy")
                 .map_err(|e| e.to_string())?;
@@ -302,6 +341,8 @@ impl NativePlayer {
                 free,
                 destroy,
                 wait_event,
+                error_string,
+                hint: Cell::new(None),
                 _library: library,
             };
             for (name, value) in [
@@ -325,11 +366,15 @@ impl NativePlayer {
             if initialize(handle.as_ptr()) < 0 {
                 return Err("Could not initialize the audio player.".into());
             }
+            request_logs(handle.as_ptr(), c"warn".as_ptr());
             Ok(player)
         }
     }
 
     pub fn command(&self, args: &[&str]) -> Result<(), String> {
+        if matches!(args.first(), Some(&("loadfile" | "stop"))) {
+            self.hint.set(None);
+        }
         let args: Vec<_> = args
             .iter()
             .map(|arg| CString::new(*arg))
@@ -342,10 +387,23 @@ impl NativePlayer {
             .collect();
         let code = unsafe { (self.command)(self.handle.as_ptr(), pointers.as_ptr()) };
         if code < 0 {
-            Err(format!("Playback command failed ({code})."))
+            Err(format!(
+                "Playback command failed: {}.",
+                self.error_text(code)
+            ))
         } else {
             Ok(())
         }
+    }
+
+    fn error_text(&self, code: c_int) -> String {
+        let pointer = unsafe { (self.error_string)(code) };
+        if pointer.is_null() {
+            return format!("mpv error {code}");
+        }
+        unsafe { CStr::from_ptr(pointer) }
+            .to_string_lossy()
+            .into_owned()
     }
 
     pub fn events(&self) -> Vec<PlaybackEvent> {
@@ -355,12 +413,27 @@ impl NativePlayer {
             let event = unsafe { &*(self.wait_event)(self.handle.as_ptr(), 0.0) };
             match event.id {
                 0 => break,
-                8 => events.push(PlaybackEvent::Playing),
+                2 if !event.data.is_null() => {
+                    let log = unsafe { &*event.data.cast::<LogMessage>() };
+                    if !log.text.is_null()
+                        && let Some(hint) =
+                            playback_hint(&unsafe { CStr::from_ptr(log.text) }.to_string_lossy())
+                    {
+                        self.hint.set(Some(hint));
+                    }
+                }
+                8 => {
+                    self.hint.set(None);
+                    events.push(PlaybackEvent::Playing);
+                }
                 7 if !event.data.is_null() => {
                     let data = unsafe { &*event.data.cast::<EndFile>() };
                     match data.reason {
                         0 => events.push(PlaybackEvent::Finished),
-                        4 => events.push(PlaybackEvent::Failed),
+                        4 => events.push(PlaybackEvent::Failed(self.hint.take().map_or_else(
+                            || format!("Audio failed to load: {}.", self.error_text(data.error)),
+                            str::to_owned,
+                        ))),
                         _ => {}
                     }
                 }
@@ -429,6 +502,31 @@ mod tests {
         fs,
         time::{Duration, Instant},
     };
+
+    #[test]
+    #[ignore = "requires a local libmpv installation"]
+    fn reports_failed_load_for_a_missing_audio_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.wav");
+        let player = Player::spawn(eframe::egui::Context::default(), &[(c"ao", c"null")]).unwrap();
+        player
+            .command(&["loadfile", path.to_str().unwrap(), "replace"])
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if let Some(PlaybackEvent::Failed(message)) = player
+                .events()
+                .into_iter()
+                .find(|event| matches!(event, PlaybackEvent::Failed(_)))
+            {
+                assert!(message.starts_with("Audio failed to load:"));
+                assert!(!message.contains("missing.wav"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "No failure received from libmpv");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     #[test]
     #[ignore = "requires a local libmpv installation"]

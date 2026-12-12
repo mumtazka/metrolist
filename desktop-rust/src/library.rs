@@ -182,6 +182,23 @@ pub fn id() -> Result<String, String> {
     Ok(output)
 }
 
+pub fn remove_download(download: &Download) -> Result<(), String> {
+    let Some(folder) = eframe::storage_dir(APP_ID).map(|base| base.join("downloads")) else {
+        return Err("Could not locate the downloads folder.".into());
+    };
+    // Imported entries can point to files owned by another app.
+    if download.path.parent() != Some(folder.as_path())
+        || download.path.file_stem() != Some(OsStr::new(&download.track.id))
+    {
+        return Ok(());
+    }
+    match fs::remove_file(&download.path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not remove the download: {error}")),
+    }
+}
+
 pub fn download(track: Track) -> Result<Download, String> {
     if !valid_id(&track.id) {
         return Err("Invalid YouTube track ID.".into());

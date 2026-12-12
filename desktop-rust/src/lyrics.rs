@@ -484,9 +484,9 @@ pub fn view(
     song: &str,
     artist: &str,
     theme: Color32,
-    timing: (f64, f64),
+    timing: (f64, f64, f32),
 ) -> ViewAction {
-    let (position, offset) = timing;
+    let (position, offset, chrome) = timing;
     let mut action = ViewAction::default();
     let rect = ui.max_rect();
     let top = Color32::from_rgb(
@@ -516,18 +516,28 @@ pub fn view(
 
     let has_sync = matches!(result, Some(Ok(Lyrics::Synced(_))));
     let header = rect.shrink2(egui::vec2(24.0, 16.0));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(header), |ui| {
+    if chrome > 0.0 {
+        let header = header.translate(egui::vec2(0.0, (chrome - 1.0) * 32.0));
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(header));
+        ui.set_opacity(chrome);
         ui.horizontal(|ui| {
             if has_sync {
-                action.resync = mode_button(ui, "repeat", "Sync lyrics");
+                let label = if offset.abs() >= 0.05 {
+                    format!("Sync lyrics  {offset:+.1} s")
+                } else {
+                    "Sync lyrics".into()
+                };
+                action.resync = studio::dialog_button(ui, &label, true, false)
+                    .on_hover_text("Align the highlighted line with the current playback position")
+                    .clicked();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 action.close = mode_button(ui, "×", "Close lyrics");
             });
         });
-    });
+    }
     let mut content = rect.shrink2(egui::vec2(56.0_f32.min(rect.width() * 0.12), 0.0));
-    content.min.y = (content.min.y + 80.0).min(content.max.y);
+    content.min.y = (content.min.y + egui::lerp(40.0..=80.0, chrome)).min(content.max.y);
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(content),
         |ui| match result {
@@ -585,8 +595,58 @@ pub fn view(
                             } else {
                                 append(text, Color32::WHITE.gamma_multiply(0.38 + 0.62 * alpha));
                             }
-                            let response =
-                                ui.add(egui::Label::new(job).wrap().sense(egui::Sense::click()));
+                            job.wrap.max_width = (ui.available_width() - 24.0).max(1.0);
+                            let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                            let (row, response) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), galley.size().y + 16.0),
+                                egui::Sense::click(),
+                            );
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text)
+                            });
+                            if ui.is_rect_visible(row) {
+                                let response = response
+                                    .clone()
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let hover = studio::motion(
+                                    ui.ctx(),
+                                    response.id.with("lyric-glow"),
+                                    response.hovered() || response.has_focus(),
+                                    0.19,
+                                );
+                                if hover > 0.0 {
+                                    for (spread, opacity) in
+                                        [(5.0, 0.035), (3.0, 0.065), (1.0, 0.11)]
+                                    {
+                                        ui.painter().rect_filled(
+                                            row.expand(spread),
+                                            12,
+                                            theme.gamma_multiply(hover * opacity),
+                                        );
+                                    }
+                                    ui.painter().rect_stroke(
+                                        row,
+                                        10,
+                                        egui::Stroke::new(
+                                            1.0_f32,
+                                            theme.gamma_multiply(hover * 0.38),
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                let position = row.min + egui::vec2(12.0, 8.0);
+                                if !current && hover > 0.0 {
+                                    ui.painter().galley_with_override_text_color(
+                                        position,
+                                        galley,
+                                        Color32::WHITE.gamma_multiply(
+                                            (0.38 + 0.62 * alpha).max(0.38 + 0.62 * hover),
+                                        ),
+                                    );
+                                } else {
+                                    ui.painter().galley(position, galley, Color32::WHITE);
+                                }
+                            }
                             if response.clicked() {
                                 action.seek = Some(line.time);
                             }
@@ -598,7 +658,7 @@ pub fn view(
                                     Some(egui::Align::Center),
                                 );
                             }
-                            ui.add_space(20.0);
+                            ui.add_space(4.0);
                         }
                         attribution(ui);
                         ui.add_space(content.height() * 0.60);

@@ -108,6 +108,8 @@ struct Preferences {
     pure_black: bool,
     dynamic_color: bool,
     fallback_color: u32,
+    color_scheme: theme::Scheme,
+    album_color: usize,
 }
 
 impl Default for Preferences {
@@ -133,6 +135,8 @@ impl Default for Preferences {
             pure_black: true,
             dynamic_color: true,
             fallback_color: theme::DEFAULT_SEED,
+            color_scheme: theme::Scheme::Auto,
+            album_color: 0,
         }
     }
 }
@@ -241,7 +245,9 @@ impl PlaylistArtwork {
 }
 
 enum TrackAction {
-    Like(Track),
+    Enqueue(Track),
+    Undownload(String),
+    RemoveLiked(String),
     AddToPlaylist(Track),
     Download(Track),
     RemoveFromPlaylist(String, String),
@@ -300,6 +306,8 @@ struct Desktop {
     media_events: Receiver<MediaControlEvent>,
     published_media_title: Option<String>,
     published_media_state: Option<bool>,
+    published_media_duration: Option<Duration>,
+    published_media_progress_at: Instant,
     current: Option<String>,
     playback_source: Option<String>,
     current_track: Option<Track>,
@@ -316,6 +324,7 @@ struct Desktop {
     playlist_delete: Option<(String, String)>,
     download_queue: VecDeque<Track>,
     download_job: Option<Receiver<Result<library::Download, String>>>,
+    downloading_track: Option<String>,
     library_status: Option<String>,
     preferences: Preferences,
     queue: VecDeque<QueuedTrack>,
@@ -406,6 +415,7 @@ impl Desktop {
                 ctx,
                 preferences.fallback_color,
                 preferences.pure_black,
+                preferences.color_scheme.variant(None),
             ),
             thumbnails: Default::default(),
             account: None,
@@ -429,6 +439,8 @@ impl Desktop {
             media_events,
             published_media_title: None,
             published_media_state: None,
+            published_media_duration: None,
+            published_media_progress_at: Instant::now(),
             current: None,
             playback_source: None,
             current_track: None,
@@ -445,6 +457,7 @@ impl Desktop {
             playlist_delete: None,
             download_queue: VecDeque::new(),
             download_job: None,
+            downloading_track: None,
             library_status: None,
             preferences,
             queue: VecDeque::new(),
@@ -641,42 +654,131 @@ impl Desktop {
             .and_then(|track| track.artwork.as_deref());
         self.thumbnails.poll(ctx);
         self.album_art.update_with_blur(ctx, artwork);
-        let seed = if self.preferences.dynamic_color {
-            self.album_art
-                .seed_for(artwork)
-                .or_else(|| self.thumbnails.seed_for(artwork))
-                .unwrap_or_else(|| {
-                    if self.album_art.is_loading() {
-                        self.theme.target_seed()
-                    } else {
-                        self.preferences.fallback_color
-                    }
-                })
+        let colors = self
+            .active_album_colors()
+            .filter(|_| self.preferences.dynamic_color);
+        let waiting =
+            self.preferences.dynamic_color && colors.is_none() && self.album_art.is_loading();
+        let seed = colors
+            .and_then(|colors| {
+                colors
+                    .seeds()
+                    .get(self.preferences.album_color)
+                    .or_else(|| colors.seeds().first())
+                    .copied()
+            })
+            .unwrap_or_else(|| {
+                if waiting {
+                    self.theme.target_seed()
+                } else {
+                    self.preferences.fallback_color
+                }
+            });
+        let scheme = self.preferences.color_scheme;
+        let variant = if waiting && scheme == theme::Scheme::Auto {
+            self.theme.variant()
         } else {
-            self.preferences.fallback_color
+            scheme.variant(colors.map(|colors| colors.colorfulness))
         };
-        self.theme.update(ctx, seed, self.preferences.pure_black);
+        self.theme
+            .update(ctx, seed, self.preferences.pure_black, variant);
+    }
+
+    fn active_album_colors(&self) -> Option<studio::AlbumColors> {
+        let artwork = self.current_track.as_ref()?.artwork.as_deref();
+        self.album_art
+            .colors_for(artwork)
+            .or_else(|| self.thumbnails.colors_for(artwork))
     }
 
     fn appearance(&mut self, ui: &mut egui::Ui) {
         let p = theme::palette(ui.ctx());
         studio::eyebrow(ui, "APPEARANCE");
         ui.add_space(3.0);
-        studio::settings_card(ui, 0, 3, |ui| {
-            let subtitle = if self.preferences.dynamic_color {
-                "Theme adapts to the current song's artwork"
-            } else {
-                "Theme uses your chosen fallback color below"
-            };
-            studio::settings_row(ui, "✦", "Dynamic color from album art", subtitle, |ui| {
-                studio::switch(
-                    ui,
-                    "Dynamic color from album art",
-                    &mut self.preferences.dynamic_color,
-                )
+        studio::settings_card(ui, 0, 4, |ui| {
+            studio::settings_row(
+                ui,
+                "✦",
+                "Dynamic color from album art",
+                "Use colors from the current song’s artwork",
+                |ui| {
+                    studio::switch(
+                        ui,
+                        "Dynamic color from album art",
+                        &mut self.preferences.dynamic_color,
+                    );
+                },
+            );
+            if self.preferences.dynamic_color
+                && let Some(colors) = self.active_album_colors()
+                && !colors.seeds().is_empty()
+            {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Album colors").color(p.muted));
+                ui.horizontal_wrapped(|ui| {
+                    for (index, &seed) in colors.seeds().iter().enumerate() {
+                        let selected = index
+                            == if self.preferences.album_color < colors.seeds().len() {
+                                self.preferences.album_color
+                            } else {
+                                0
+                            };
+                        if studio::color_swatch(
+                            ui,
+                            &format!("Album color {}", index + 1),
+                            seed,
+                            selected,
+                        ) {
+                            self.preferences.album_color = index;
+                        }
+                    }
+                });
+            }
+        });
+        studio::settings_card(ui, 1, 4, |ui| {
+            studio::settings_row(
+                ui,
+                "◉",
+                "Color scheme",
+                "Auto adapts the palette to the artwork’s colorfulness",
+                |_| {},
+            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                for scheme in theme::Scheme::ALL {
+                    if studio::settings_chip(
+                        ui,
+                        scheme.label(),
+                        self.preferences.color_scheme == scheme,
+                    ) {
+                        self.preferences.color_scheme = scheme;
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Current palette").color(p.muted));
+                for (label, color) in [
+                    ("Primary", p.primary),
+                    ("Secondary", p.secondary),
+                    ("Tertiary", p.tertiary),
+                    ("Surface", p.container),
+                ] {
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 17.0), egui::Sense::hover());
+                    ui.painter().rect(
+                        rect,
+                        5,
+                        color,
+                        egui::Stroke::new(1.0_f32, p.outline_variant),
+                        egui::StrokeKind::Inside,
+                    );
+                    response.on_hover_text(label);
+                }
             });
         });
-        studio::settings_card(ui, 1, 3, |ui| {
+        studio::settings_card(ui, 2, 4, |ui| {
             studio::settings_row(
                 ui,
                 "☾",
@@ -687,76 +789,70 @@ impl Desktop {
                         ui,
                         "Pure black background",
                         &mut self.preferences.pure_black,
-                    )
+                    );
                 },
             );
         });
-        studio::settings_card(ui, 2, 3, |ui| {
+        studio::settings_card(ui, 3, 4, |ui| {
             let subtitle = if self.preferences.dynamic_color {
-                "Used when no album art is available"
+                "Used when no album colors are available"
             } else {
-                "Active — dynamic color is off"
+                "Used for the current theme"
             };
             studio::settings_row(ui, "◉", "Fallback theme color", subtitle, |_| {});
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.add_space(56.0);
-                ui.spacing_mut().item_spacing.x = 10.0;
-                for (label, seed) in theme::SWATCHES {
-                    let (rect, response) =
-                        ui.allocate_exact_size(egui::Vec2::splat(36.0), egui::Sense::click());
-                    let selected = seed == self.preferences.fallback_color;
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::WidgetType::SelectableLabel,
-                            true,
-                            selected,
-                            label,
-                        )
-                    });
-                    let alpha = if self.preferences.dynamic_color && !response.hovered() {
-                        0.45
-                    } else {
-                        1.0
-                    };
-                    ui.painter().circle_filled(
-                        rect.center(),
-                        18.0,
-                        theme::rgb(seed).gamma_multiply(alpha),
-                    );
-                    if selected {
-                        ui.painter().circle_stroke(
-                            rect.center(),
-                            16.5,
-                            egui::Stroke::new(3.0_f32, p.text.gamma_multiply(alpha)),
-                        );
-                        ui.painter().line_segment(
-                            [
-                                rect.center() + egui::vec2(-6.0, 0.0),
-                                rect.center() + egui::vec2(-2.0, 4.0),
-                            ],
-                            egui::Stroke::new(2.0_f32, p.text),
-                        );
-                        ui.painter().line_segment(
-                            [
-                                rect.center() + egui::vec2(-2.0, 4.0),
-                                rect.center() + egui::vec2(6.0, -5.0),
-                            ],
-                            egui::Stroke::new(2.0_f32, p.text),
-                        );
-                    }
-                    if response.on_hover_text(label).clicked() {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                for &(label, seed) in theme::SWATCHES {
+                    if studio::color_swatch(
+                        ui,
+                        label,
+                        seed,
+                        seed == self.preferences.fallback_color,
+                    ) {
                         self.preferences.fallback_color = seed;
                     }
                 }
             });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let [r, g, b, _] = theme::rgb(self.preferences.fallback_color).to_array();
+                let mut rgb = [r, g, b];
+                if ui
+                    .color_edit_button_srgb(&mut rgb)
+                    .on_hover_text("Choose any color")
+                    .changed()
+                {
+                    self.preferences.fallback_color =
+                        u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
+                }
+                ui.label("Custom color");
+                ui.label(
+                    RichText::new(format!(
+                        "#{:06X}",
+                        self.preferences.fallback_color & 0xFFFFFF
+                    ))
+                    .monospace()
+                    .color(p.muted),
+                );
+            });
         });
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
+    fn top_bar(&mut self, ctx: &egui::Context, chrome: f32) {
         let p = theme::palette(ctx);
         egui::TopBottomPanel::top("navigation")
-            .frame(studio::panel(p.low, 12, 10))
-            .show(ctx, |ui| {
+            .exact_height(64.0 * chrome)
+            .frame(egui::Frame::new().fill(p.low))
+            .show(ctx, |panel| {
+                let width = panel.max_rect().width();
+                let ui = &mut studio::motion_panel(
+                    panel,
+                    egui::vec2(width, 64.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    egui::vec2(12.0, 10.0),
+                    chrome,
+                );
                 ui.horizontal(|ui| {
                     studio::brand(ui);
                     ui.add_space(4.0);
@@ -937,7 +1033,7 @@ impl Desktop {
             });
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context) {
+    fn sidebar(&mut self, ctx: &egui::Context, chrome: f32) {
         let p = theme::palette(ctx);
         let compact = self.preferences.collapsed_library || ctx.screen_rect().width() < 700.0;
         let width = ctx.screen_rect().width();
@@ -954,11 +1050,20 @@ impl Desktop {
         } else {
             276.0
         };
+        let width = ctx.animate_value_with_time(egui::Id::new("library-width"), width, 0.20);
         egui::SidePanel::left("library")
-            .exact_width(width)
+            .exact_width(width * chrome)
             .resizable(false)
-            .frame(studio::panel(p.low, 8, 8))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::new().fill(p.low))
+            .show(ctx, |panel| {
+                let height = panel.max_rect().height();
+                let ui = &mut studio::motion_panel(
+                    panel,
+                    egui::vec2(width, height),
+                    egui::Align2::RIGHT_TOP,
+                    egui::vec2(8.0, 8.0),
+                    chrome,
+                );
                 if compact {
                     if studio::nav(ui, "☰", "Expand library", false, true) {
                         self.preferences.collapsed_library = false;
@@ -1398,8 +1503,8 @@ impl Desktop {
         enum Action {
             TrackControl(TrackAction),
             Open(Item),
-            Enqueue(Track),
         }
+        let columns = TrackColumns::new(ui.available_width());
         let mut selected = None;
         let mut has_items = false;
         let mut seen = std::collections::HashSet::new();
@@ -1465,7 +1570,11 @@ impl Desktop {
                                 );
                             }
                             ui.add_space(4.0);
-                            let width = (ui.available_width() - 150.0).max(30.0);
+                            let width = if matches!(item, Item::Song(_)) {
+                                columns.title_width(ui)
+                            } else {
+                                (ui.available_width() - 44.0).max(20.0)
+                            };
                             ui.allocate_ui_with_layout(
                                 egui::vec2(width, 40.0),
                                 egui::Layout::top_down(egui::Align::LEFT),
@@ -1474,7 +1583,9 @@ impl Desktop {
                                     ui.add(
                                         egui::Label::new(RichText::new(title).strong()).truncate(),
                                     );
-                                    let detail = if detail.is_empty() {
+                                    let detail = if let Item::Song(track) = item {
+                                        track.artist.as_str()
+                                    } else if detail.is_empty() {
                                         item.category().singular()
                                     } else {
                                         detail
@@ -1488,15 +1599,13 @@ impl Desktop {
                                 },
                             );
                             if let Item::Song(track) = item {
-                                if studio::track_button(ui, "≡", "Add to end of queue", true)
-                                    .clicked()
-                                {
-                                    selected = Some(Action::Enqueue(track.clone()));
-                                }
+                                columns.album(ui, track);
+                                columns.duration(ui, track);
                                 if let Some(choice) = track_controls(
                                     ui,
                                     track,
                                     &self.preferences,
+                                    &self.page,
                                     self.download_job.is_some(),
                                 ) {
                                     selected = Some(Action::TrackControl(choice));
@@ -1535,10 +1644,6 @@ impl Desktop {
                     },
                 );
             }
-            Some(Action::Enqueue(track)) => self.queue.push_back(QueuedTrack {
-                track,
-                explicit: true,
-            }),
             None => {}
         }
     }
@@ -1684,6 +1789,9 @@ impl Desktop {
             return;
         }
         ui.add_space(10.0);
+        let route = Page::LocalPlaylist(playlist.id.clone());
+        let columns = TrackColumns::new(ui.available_width());
+        columns.header(ui, 91.0, 8.0);
         let playing = self.active
             && self
                 .player
@@ -1769,14 +1877,7 @@ impl Desktop {
                     }
                     contents.add_space(7.0);
                     contents.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if studio::track_button(ui, "trash", "Remove from playlist", true).clicked()
-                        {
-                            action = Some(TrackAction::RemoveFromPlaylist(
-                                playlist.id.clone(),
-                                track.id.clone(),
-                            ));
-                        }
-                        let buttons_width = 84.0 + ui.spacing().item_spacing.x * 2.0;
+                        let buttons_width = TrackColumns::controls_width(ui);
                         ui.allocate_ui_with_layout(
                             egui::vec2(buttons_width, 28.0),
                             egui::Layout::left_to_right(egui::Align::Center),
@@ -1785,16 +1886,15 @@ impl Desktop {
                                     ui,
                                     track,
                                     &self.preferences,
+                                    &route,
                                     self.download_job.is_some(),
                                 ) {
                                     action = Some(choice);
                                 }
                             },
                         );
-                        let duration = track
-                            .duration_ms
-                            .map_or_else(|| "—".to_owned(), |ms| format_time(ms as f64 / 1000.0));
-                        ui.label(RichText::new(duration).size(12.0).color(p.muted));
+                        columns.duration(ui, track);
+                        columns.album(ui, track);
                         let width = ui.available_width();
                         ui.allocate_ui_with_layout(
                             egui::vec2(width, 38.0),
@@ -1993,6 +2093,7 @@ impl Desktop {
         };
         let mut selected = None;
         let mut create = false;
+        let mut add_liked = false;
         let modal = egui::Modal::new(egui::Id::new("playlist-picker"))
             .frame(frame)
             .show(ctx, |ui| {
@@ -2020,6 +2121,30 @@ impl Desktop {
                 egui::ScrollArea::vertical()
                     .max_height((ctx.screen_rect().height() * 0.36).clamp(56.0, 240.0))
                     .show(ui, |ui| {
+                        let liked = self
+                            .preferences
+                            .liked
+                            .iter()
+                            .any(|entry| entry.id == track.id);
+                        studio::playlist_card(
+                            ui,
+                            "Liked Songs",
+                            "Your favorite songs",
+                            |ui, rect| {
+                                ui.painter().rect_filled(rect, 8, p.selected);
+                                studio::icon(ui.painter(), rect.center(), "♥", p.on_selected);
+                            },
+                            |ui| {
+                                add_liked = studio::dialog_button(
+                                    ui,
+                                    if liked { "Added" } else { "Add" },
+                                    !liked,
+                                    true,
+                                )
+                                .clicked();
+                            },
+                        );
+                        ui.add_space(4.0);
                         if self.preferences.local_playlists.is_empty() {
                             ui.label(
                                 RichText::new("No playlists yet. Create one below.").color(p.muted),
@@ -2066,7 +2191,7 @@ impl Desktop {
                     });
                 });
             });
-        if create || selected.is_some() || modal.should_close() {
+        if create || add_liked || selected.is_some() || modal.should_close() {
             let track = self.playlist_picker.take().unwrap();
             if create {
                 self.playlist_editor = Some(PlaylistEditor {
@@ -2075,6 +2200,15 @@ impl Desktop {
                     ..Default::default()
                 });
                 ctx.request_repaint();
+            } else if add_liked {
+                if !self
+                    .preferences
+                    .liked
+                    .iter()
+                    .any(|entry| entry.id == track.id)
+                {
+                    self.preferences.liked.push(track);
+                }
             } else if let Some(playlist) = self
                 .preferences
                 .local_playlists
@@ -2089,7 +2223,28 @@ impl Desktop {
 
     fn track_action(&mut self, action: TrackAction) {
         match action {
-            TrackAction::Like(track) => self.toggle_liked(track),
+            TrackAction::Enqueue(track) => self.queue.push_back(QueuedTrack {
+                track,
+                explicit: true,
+            }),
+            TrackAction::RemoveLiked(id) => self.preferences.liked.retain(|track| track.id != id),
+            TrackAction::Undownload(id) => {
+                if let Some(index) = self
+                    .preferences
+                    .downloads
+                    .iter()
+                    .position(|entry| entry.track.id == id)
+                {
+                    let entry = &self.preferences.downloads[index];
+                    if let Err(error) = library::remove_download(entry) {
+                        self.library_status = Some(error.clone());
+                        self.playback_status = error;
+                    } else {
+                        self.preferences.downloads.remove(index);
+                        self.library_status = None;
+                    }
+                }
+            }
             TrackAction::AddToPlaylist(track) => {
                 self.playlist_picker = Some(track);
             }
@@ -2127,6 +2282,7 @@ impl Desktop {
                 Err(error) => self.library_status = Some(error),
             }
             self.download_job = None;
+            self.downloading_track = None;
         }
         while let Some(track) = self.download_queue.pop_front() {
             if self
@@ -2138,6 +2294,7 @@ impl Desktop {
                 continue;
             }
             let (send, receive) = mpsc::channel();
+            self.downloading_track = Some(track.id.clone());
             self.download_job = Some(receive);
             std::thread::spawn(move || {
                 let _ = send.send(library::download(track));
@@ -2207,7 +2364,7 @@ impl Desktop {
         }
     }
 
-    fn lyrics_page(&mut self, ui: &mut egui::Ui) {
+    fn lyrics_page(&mut self, ui: &mut egui::Ui, chrome: f32) {
         let position = self
             .player
             .as_ref()
@@ -2229,7 +2386,7 @@ impl Desktop {
             title,
             artist,
             self.theme.accent(),
-            (position, self.lyrics_offset),
+            (position, self.lyrics_offset, chrome),
         );
         if action.close {
             self.lyrics_activity = None;
@@ -2331,6 +2488,12 @@ impl Desktop {
         let typing = ctx.memory(|memory| {
             memory.has_focus(search) || memory.has_focus(egui::Id::new("local-file-path"))
         });
+        if !typing
+            && self.lyrics_activity.is_some()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.lyrics_activity = None;
+        }
         if !typing && self.current.is_some() {
             for _ in 0..ctx.input_mut(|input| take_playback_space(&mut input.events)) {
                 self.toggle_playback();
@@ -2374,12 +2537,14 @@ impl Desktop {
         let Some(controls) = &mut self.media_controls else {
             return;
         };
-        if self.current != self.published_media_title {
-            let duration = self
-                .player
-                .as_ref()
-                .and_then(|player| player.number(c"duration"))
-                .and_then(|duration| Duration::try_from_secs_f64(duration).ok());
+        let duration = self
+            .player
+            .as_ref()
+            .filter(|_| self.active)
+            .and_then(|player| player.number(c"duration"))
+            .and_then(|duration| Duration::try_from_secs_f64(duration).ok());
+        let track_changed = self.current != self.published_media_title;
+        if track_changed || duration != self.published_media_duration {
             let _ = controls.set_metadata(MediaMetadata {
                 title: self.current.as_deref(),
                 artist: self
@@ -2390,8 +2555,14 @@ impl Desktop {
                 ..Default::default()
             });
             self.published_media_title = self.current.clone();
+            self.published_media_duration = duration;
         }
-        if state != self.published_media_state {
+        // Publish progress after mpv has loaded the track and throughout playback.
+        if track_changed
+            || state != self.published_media_state
+            || (state.is_some()
+                && self.published_media_progress_at.elapsed() >= Duration::from_millis(250))
+        {
             let progress = self
                 .player
                 .as_ref()
@@ -2404,6 +2575,7 @@ impl Desktop {
                 None => MediaPlayback::Stopped,
             });
             self.published_media_state = state;
+            self.published_media_progress_at = Instant::now();
         }
     }
 
@@ -2718,10 +2890,8 @@ impl Desktop {
                         self.play_next();
                     }
                 }
-                PlaybackEvent::Failed => {
-                    self.active = false;
-                    self.playback_started = None;
-                    self.playback_status = "Audio failed to load. For YouTube, check your connection and yt-dlp installation.".into();
+                PlaybackEvent::Failed(message) => {
+                    self.playback_failed(message);
                 }
                 PlaybackEvent::Unavailable(message) => {
                     self.active = false;
@@ -2738,6 +2908,27 @@ impl Desktop {
                 }
             }
         }
+    }
+
+    fn playback_failed(&mut self, message: String) {
+        self.active = false;
+        self.playback_started = None;
+        if let Some(track) = self.current_track.clone()
+            && self
+                .playback_source
+                .as_deref()
+                .is_some_and(|source| !source.starts_with("https://"))
+        {
+            let search_playback = self.search_playback;
+            let source = format!("https://www.youtube.com/watch?v={}", track.id);
+            if self.play(track.title.clone(), &source) {
+                self.search_playback = search_playback;
+                self.current_track = Some(track);
+                self.playback_status = "Local audio unreadable. Trying stream…".into();
+                return;
+            }
+        }
+        self.playback_status = message;
     }
 
     fn refresh_native_cache(&mut self) {
@@ -2915,14 +3106,22 @@ impl Desktop {
         }
     }
 
-    fn queue_panel(&mut self, ctx: &egui::Context) {
+    fn queue_panel(&mut self, ctx: &egui::Context, progress: f32) {
         let p = theme::palette(ctx);
         let width = (ctx.screen_rect().width() * 0.32).clamp(180.0, 320.0);
         egui::SidePanel::right("play-queue")
-            .exact_width(width)
+            .exact_width(width * progress)
             .resizable(false)
-            .frame(studio::panel(p.low, 12, 12))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::new().fill(p.low))
+            .show(ctx, |panel| {
+                let height = panel.max_rect().height();
+                let ui = &mut studio::motion_panel(
+                    panel,
+                    egui::vec2(width, height),
+                    egui::Align2::LEFT_TOP,
+                    egui::vec2(12.0, 12.0),
+                    progress,
+                );
                 ui.horizontal(|ui| {
                     studio::heading(ui, "Queue", 20.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2962,13 +3161,7 @@ impl Desktop {
             });
     }
 
-    fn now_playing_panel(&mut self, ctx: &egui::Context) {
-        if !self.preferences.show_now_playing
-            || ctx.screen_rect().width() < 900.0
-            || self.current.is_none()
-        {
-            return;
-        }
+    fn now_playing_panel(&mut self, ctx: &egui::Context, progress: f32) {
         let p = theme::palette(ctx);
         let width = if ctx.screen_rect().width() < 1100.0 {
             244.0
@@ -2976,10 +3169,18 @@ impl Desktop {
             280.0
         };
         egui::SidePanel::right("now-playing")
-            .exact_width(width)
+            .exact_width(width * progress)
             .resizable(false)
-            .frame(studio::panel(p.low, 16, 12))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::new().fill(p.low))
+            .show(ctx, |panel| {
+                let height = panel.max_rect().height();
+                let ui = &mut studio::motion_panel(
+                    panel,
+                    egui::vec2(width, height),
+                    egui::Align2::LEFT_TOP,
+                    egui::vec2(16.0, 12.0),
+                    progress,
+                );
                 ui.horizontal(|ui| {
                     studio::heading(ui, "Now playing", 20.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3108,7 +3309,8 @@ impl Desktop {
                 ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
                 ui.add(
                     egui::Label::new(RichText::new(detail).size(12.0).color(p.muted)).truncate(),
-                );
+                )
+                .on_hover_text(detail);
             },
         );
         if let Some(track) = current.clone() {
@@ -3211,13 +3413,21 @@ impl Desktop {
                 .max_rect(right)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
+        let now_playing_available =
+            ui.ctx().screen_rect().width() >= 900.0 && self.current.is_some();
+        let now_playing_open =
+            now_playing_available && self.preferences.show_now_playing && !self.queue_open;
         if studio::transport_icon(
             &mut tools,
             "info",
-            "Now playing panel",
+            if now_playing_open {
+                "Hide Now Playing"
+            } else {
+                "Show Now Playing"
+            },
             32.0,
-            true,
-            self.preferences.show_now_playing && !self.queue_open,
+            now_playing_available,
+            now_playing_open,
             true,
         ) {
             self.preferences.show_now_playing =
@@ -3227,7 +3437,11 @@ impl Desktop {
         if studio::transport_icon(
             &mut tools,
             "queue",
-            "Queue",
+            if self.queue_open {
+                "Hide Queue"
+            } else {
+                "Show Queue"
+            },
             32.0,
             true,
             self.queue_open,
@@ -3241,7 +3455,7 @@ impl Desktop {
             if self.lyrics_activity.is_some() {
                 "Hide lyrics"
             } else {
-                "Lyrics"
+                "Show lyrics"
             },
             32.0,
             self.current.is_some(),
@@ -3257,33 +3471,55 @@ impl Desktop {
                     .iter()
                     .any(|download| download.track.id == track.id)
             });
+            let downloading = current
+                .as_ref()
+                .is_some_and(|track| self.downloading_track.as_deref() == Some(track.id.as_str()));
+            let (glyph, label) = if downloaded {
+                ("download-complete", "Downloaded")
+            } else if downloading {
+                ("download-pending", "Downloading…")
+            } else {
+                ("↓", "Download")
+            };
             if studio::transport_icon(
                 &mut tools,
-                "↓",
-                if downloaded {
-                    "Already downloaded"
-                } else {
-                    "Download"
-                },
+                glyph,
+                label,
                 32.0,
                 !downloaded && current.is_some() && self.download_job.is_none(),
-                downloaded,
+                downloaded || downloading,
                 false,
             ) && let Some(track) = current
             {
                 self.track_action(TrackAction::Download(track));
             }
         }
-        let volume_change = if tools.available_width() >= 88.0 {
-            let width = (tools.available_width() - 28.0).clamp(54.0, 86.0);
-            studio::transport_slider(
+        let spacing = tools.spacing().item_spacing.x;
+        let volume_label_width = 34.0;
+        let volume_reserve = volume_label_width + 24.0 + 2.0 * spacing;
+        let show_stop = right.width() >= 310.0
+            && tools.available_width() >= volume_reserve + 42.0 + 24.0 + spacing;
+        let available_slider_width =
+            tools.available_width() - volume_reserve - if show_stop { 24.0 + spacing } else { 0.0 };
+        let volume_change = if available_slider_width >= 42.0 {
+            let (label, _) = tools
+                .allocate_exact_size(egui::vec2(volume_label_width, 24.0), egui::Sense::hover());
+            let changed = studio::transport_slider(
                 &mut tools,
                 "Volume",
                 &mut self.preferences.volume,
                 100.0,
-                width,
+                available_slider_width.min(86.0),
                 false,
-            )
+            );
+            tools.painter().text(
+                label.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{:.0}%", self.preferences.volume),
+                egui::FontId::proportional(12.0),
+                p.muted,
+            );
+            changed
         } else {
             false
         };
@@ -3307,7 +3543,7 @@ impl Desktop {
         if muting {
             self.preferences.muted = !self.preferences.muted;
         }
-        let stop = if right.width() >= 310.0 {
+        let stop = if show_stop {
             studio::transport_icon(&mut tools, "■", "Stop", 24.0, self.active, false, false)
         } else {
             false
@@ -3555,8 +3791,17 @@ impl eframe::App for Desktop {
         self.media_shortcuts();
         let immersive = if let Some(last_activity) = &mut self.lyrics_activity {
             if ctx.input(|input| {
-                input.pointer.delta() != egui::Vec2::ZERO || input.pointer.any_pressed()
-            }) {
+                input.pointer.delta() != egui::Vec2::ZERO
+                    || input.pointer.any_down()
+                    || input.raw_scroll_delta != egui::Vec2::ZERO
+                    || input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+            }) || self.playlist_picker.is_some()
+                || self.playlist_editor.is_some()
+                || self.playlist_delete.is_some()
+            {
                 *last_activity = Instant::now();
             }
             let timeout = Duration::from_secs(20);
@@ -3569,8 +3814,9 @@ impl eframe::App for Desktop {
         } else {
             false
         };
-        if !immersive {
-            self.top_bar(ctx);
+        let chrome = studio::motion(ctx, egui::Id::new("lyrics-chrome"), !immersive, 0.42);
+        if chrome > 0.0 {
+            self.top_bar(ctx, chrome);
         }
         if let Some(error) = self.login_error.clone() {
             egui::Window::new("YouTube sign-in")
@@ -3583,23 +3829,47 @@ impl eframe::App for Desktop {
                     }
                 });
         }
-        if !immersive && (self.current.is_some() || !self.playback_status.is_empty()) {
+        if chrome > 0.0 && (self.current.is_some() || !self.playback_status.is_empty()) {
             egui::TopBottomPanel::bottom("playback")
-                .frame(studio::panel(p.container, 14, 0))
-                .show(ctx, |ui| {
+                .exact_height(102.0 * chrome)
+                .frame(egui::Frame::new().fill(p.container))
+                .show(ctx, |panel| {
+                    let width = panel.max_rect().width();
+                    let ui = &mut studio::motion_panel(
+                        panel,
+                        egui::vec2(width, 102.0),
+                        egui::Align2::LEFT_TOP,
+                        egui::vec2(14.0, 0.0),
+                        chrome,
+                    );
                     studio::rule(ui);
                     self.player_bar(ui);
                 });
         }
 
-        if !immersive {
-            self.sidebar(ctx);
-            if !self.queue_open {
-                self.now_playing_panel(ctx);
-            }
+        if chrome > 0.0 {
+            self.sidebar(ctx, chrome);
         }
-        if self.queue_open {
-            self.queue_panel(ctx);
+        let queue = studio::motion(
+            ctx,
+            egui::Id::new("queue-panel-motion"),
+            self.queue_open,
+            0.24,
+        ) * chrome;
+        let now_playing = studio::motion(
+            ctx,
+            egui::Id::new("now-playing-motion"),
+            !self.queue_open
+                && self.preferences.show_now_playing
+                && ctx.screen_rect().width() >= 900.0
+                && self.current.is_some(),
+            0.24,
+        ) * chrome;
+        if queue > 0.0 {
+            self.queue_panel(ctx, queue);
+        }
+        if now_playing > 0.0 {
+            self.now_playing_panel(ctx, now_playing);
         }
 
         if self.preferences.floating_player {
@@ -3627,16 +3897,24 @@ impl eframe::App for Desktop {
             );
         }
 
-        if self.lyrics_activity.is_some() {
+        let lyrics_open = self.lyrics_activity.is_some();
+        let lyrics_fade = studio::motion(ctx, egui::Id::new("lyrics-page"), lyrics_open, 0.26);
+        if lyrics_open {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| self.lyrics_page(ui));
+                .show(ctx, |ui| {
+                    ui.set_opacity(lyrics_fade);
+                    self.lyrics_page(ui, chrome);
+                });
             self.playlist_dialog(ctx);
             return;
         }
         egui::CentralPanel::default()
             .frame(studio::panel(p.background, 24, 24))
             .show(ctx, |ui| {
+                if lyrics_fade > 0.0 {
+                    ui.set_opacity((1.0 - lyrics_fade).max(0.28));
+                }
                 let title = match &self.page {
                     Page::Home => "Listen now".into(),
                     Page::Liked => "Liked songs".into(),
@@ -4056,10 +4334,11 @@ impl eframe::App for Desktop {
                     return;
                 }
 
+                let columns = TrackColumns::new(ui.available_width());
+                columns.header(ui, 58.0, 4.0);
                 enum Action {
                     TrackControl(TrackAction),
                     Play(usize),
-                    Enqueue(Track),
                 }
 
                 let mut action = None;
@@ -4100,7 +4379,7 @@ impl eframe::App for Desktop {
                                     studio::icon(ui.painter(), cover.center(), "▶", p.text);
                                 }
                                 ui.add_space(4.0);
-                                let label_width = (ui.available_width() - 150.0).max(20.0);
+                                let label_width = columns.title_width(ui);
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(label_width, 40.0),
                                     egui::Layout::top_down(egui::Align::LEFT),
@@ -4110,25 +4389,23 @@ impl eframe::App for Desktop {
                                             egui::Label::new(RichText::new(&track.title).strong())
                                                 .truncate(),
                                         );
-                                        if !track.artist.is_empty() {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&track.artist).color(p.muted),
-                                                )
-                                                .truncate(),
-                                            );
-                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&track.artist)
+                                                    .size(12.0)
+                                                    .color(p.muted),
+                                            )
+                                            .truncate(),
+                                        );
                                     },
                                 );
-                                if studio::track_button(ui, "≡", "Add to end of queue", true)
-                                    .clicked()
-                                {
-                                    action = Some(Action::Enqueue(track.clone()));
-                                }
+                                columns.album(ui, track);
+                                columns.duration(ui, track);
                                 if let Some(choice) = track_controls(
                                     ui,
                                     track,
                                     &self.preferences,
+                                    &self.page,
                                     self.download_job.is_some(),
                                 ) {
                                     action = Some(Action::TrackControl(choice));
@@ -4146,10 +4423,6 @@ impl eframe::App for Desktop {
                             self.play_track(track.clone());
                         }
                     }
-                    Some(Action::Enqueue(track)) => self.queue.push_back(QueuedTrack {
-                        track,
-                        explicit: true,
-                    }),
                     None => {}
                 }
             });
@@ -4157,43 +4430,160 @@ impl eframe::App for Desktop {
     }
 }
 
+struct TrackColumns {
+    album_width: f32,
+}
+
+impl TrackColumns {
+    const DURATION_WIDTH: f32 = 50.0;
+
+    fn new(width: f32) -> Self {
+        Self {
+            album_width: if width >= 580.0 {
+                (width * 0.53 - 162.0).max(125.0)
+            } else {
+                0.0
+            },
+        }
+    }
+
+    fn controls_width(ui: &egui::Ui) -> f32 {
+        84.0 + ui.spacing().item_spacing.x * 2.0
+    }
+
+    fn title_width(&self, ui: &egui::Ui) -> f32 {
+        let gaps = if self.album_width > 0.0 { 3.0 } else { 2.0 };
+        (ui.available_width()
+            - Self::controls_width(ui)
+            - Self::DURATION_WIDTH
+            - self.album_width
+            - gaps * ui.spacing().item_spacing.x)
+            .max(20.0)
+    }
+
+    fn header(&self, ui: &mut egui::Ui, start: f32, end: f32) {
+        let p = theme::palette(ui.ctx());
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::hover());
+        let gap = ui.spacing().item_spacing.x;
+        let length_right = rect.right() - end - Self::controls_width(ui) - gap;
+        for (label, x, align) in [
+            ("Title", rect.left() + start, egui::Align2::LEFT_CENTER),
+            (
+                "Album",
+                length_right - Self::DURATION_WIDTH - gap - self.album_width,
+                egui::Align2::LEFT_CENTER,
+            ),
+            ("Time", length_right, egui::Align2::RIGHT_CENTER),
+        ] {
+            if label != "Album" || self.album_width > 0.0 {
+                ui.painter().text(
+                    egui::pos2(x, rect.center().y),
+                    align,
+                    label,
+                    egui::FontId::proportional(12.0),
+                    p.muted,
+                );
+            }
+        }
+        studio::rule(ui);
+    }
+
+    fn album(&self, ui: &mut egui::Ui, track: &Track) {
+        if self.album_width > 0.0 {
+            Self::cell(
+                ui,
+                self.album_width,
+                track
+                    .album
+                    .as_deref()
+                    .filter(|name| !name.trim().is_empty())
+                    .unwrap_or("—"),
+                egui::Align2::LEFT_CENTER,
+            );
+        }
+    }
+
+    fn duration(&self, ui: &mut egui::Ui, track: &Track) {
+        let value = track
+            .duration_ms
+            .map_or_else(|| "—".to_owned(), |ms| format_time(ms as f64 / 1000.0));
+        Self::cell(ui, Self::DURATION_WIDTH, &value, egui::Align2::RIGHT_CENTER);
+    }
+
+    fn cell(ui: &mut egui::Ui, width: f32, value: &str, align: egui::Align2) {
+        let p = theme::palette(ui.ctx());
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, 24.0), egui::Sense::hover());
+        let mut job = egui::text::LayoutJob::single_section(
+            value.to_owned(),
+            egui::TextFormat::simple(egui::FontId::proportional(13.0), p.muted),
+        );
+        job.wrap.max_width = rect.width();
+        job.wrap.max_rows = 1;
+        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+        if galley.elided {
+            response.on_hover_text(value);
+        }
+        let text_rect = align.align_size_within_rect(galley.size(), rect);
+        ui.painter()
+            .with_clip_rect(rect)
+            .galley(text_rect.min, galley, p.muted);
+    }
+}
+
 fn track_controls(
     ui: &mut egui::Ui,
     track: &Track,
     preferences: &Preferences,
+    page: &Page,
     downloading: bool,
 ) -> Option<TrackAction> {
-    let liked = preferences.liked.iter().any(|entry| entry.id == track.id);
     let downloaded = preferences
         .downloads
         .iter()
         .any(|entry| entry.track.id == track.id);
-    let like = studio::track_button(
-        ui,
-        if liked { "♥" } else { "heart-outline" },
-        if liked {
-            "Remove from Liked Songs"
-        } else {
-            "Like track"
-        },
-        true,
-    );
     let playlist = studio::track_button(ui, "playlist-add", "Add to playlist", true);
-    let download = studio::track_button(
-        ui,
-        "↓",
-        if downloaded { "Downloaded" } else { "Download" },
-        !downloaded && !downloading,
-    );
-    if like.clicked() {
-        Some(TrackAction::Like(track.clone()))
-    } else if playlist.clicked() {
+    let (icon, label) = if downloaded {
+        ("download-complete", "Downloaded")
+    } else {
+        ("↓", "Download")
+    };
+    let download = studio::track_button(ui, icon, label, !downloaded && !downloading);
+    let mut action = if playlist.clicked() {
         Some(TrackAction::AddToPlaylist(track.clone()))
     } else if download.clicked() {
         Some(TrackAction::Download(track.clone()))
     } else {
         None
-    }
+    };
+
+    egui::Popup::menu(&studio::track_button(ui, "•••", "More actions", true)).show(|ui| {
+        ui.set_min_width(178.0);
+        ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+        if ui.button("Add to queue").clicked() {
+            action = Some(TrackAction::Enqueue(track.clone()));
+            ui.close();
+        }
+        if let Page::LocalPlaylist(id) = page
+            && ui.button("Remove from playlist").clicked()
+        {
+            action = Some(TrackAction::RemoveFromPlaylist(
+                id.clone(),
+                track.id.clone(),
+            ));
+            ui.close();
+        }
+        if matches!(page, Page::Liked) && ui.button("Remove from Liked Songs").clicked() {
+            action = Some(TrackAction::RemoveLiked(track.id.clone()));
+            ui.close();
+        }
+        if downloaded && ui.button("Remove download").clicked() {
+            action = Some(TrackAction::Undownload(track.id.clone()));
+            ui.close();
+        }
+    });
+    action
 }
 
 impl Page {

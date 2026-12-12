@@ -8,6 +8,7 @@ use crate::{catalog::valid_artwork_url, theme};
 pub fn configure(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
+    style.interaction.selectable_labels = false;
     style
         .text_styles
         .insert(TextStyle::Body, FontId::proportional(14.0));
@@ -78,6 +79,27 @@ pub fn panel(fill: Color32, x: i8, y: i8) -> Frame {
         .inner_margin(Margin::symmetric(x, y))
 }
 
+pub fn motion(ctx: &egui::Context, id: egui::Id, target: bool, duration: f32) -> f32 {
+    ctx.animate_bool_with_time_and_easing(id, target, duration, |t| t * t * (3.0 - 2.0 * t))
+}
+
+pub fn motion_panel(
+    ui: &mut Ui,
+    full_size: Vec2,
+    align: egui::Align2,
+    margin: Vec2,
+    progress: f32,
+) -> Ui {
+    let visible = ui.max_rect();
+    let rect = align
+        .align_size_within_rect(full_size, visible)
+        .shrink2(margin);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    child.set_clip_rect(ui.clip_rect().intersect(visible));
+    child.set_opacity(progress);
+    child
+}
+
 pub fn heading(ui: &mut Ui, title: impl Into<String>, size: f32) {
     ui.label(RichText::new(title.into()).font(FontId::new(size, bold_family())));
 }
@@ -95,9 +117,17 @@ pub fn clickable_row(ui: &mut Ui, height: f32, label: &str) -> (Ui, egui::Respon
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    if ui.rect_contains_pointer(rect) || response.has_focus() {
-        ui.painter()
-            .rect_filled(rect, 8, theme::palette(ui.ctx()).high);
+    if ui.is_rect_visible(rect) {
+        let hover = motion(
+            ui.ctx(),
+            response.id.with("row-hover"),
+            ui.rect_contains_pointer(rect) || response.has_focus(),
+            0.16,
+        );
+        if hover > 0.0 {
+            ui.painter()
+                .rect_filled(rect, 8, theme::palette(ui.ctx()).high.gamma_multiply(hover));
+        }
     }
     let child = ui.new_child(
         egui::UiBuilder::new()
@@ -115,6 +145,32 @@ pub fn rule(ui: &mut Ui) {
         rect.center().y,
         Stroke::new(1.0_f32, p.outline_variant.gamma_multiply(0.4)),
     );
+}
+
+fn download_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32, hover: f32) {
+    let drop = hover * (1.6 + 3.0 * (std::f32::consts::PI * hover).sin());
+    let arrow = center + egui::vec2(0.0, drop);
+    let stroke = Stroke::new(1.6_f32, color);
+    let tip = arrow + egui::vec2(0.0, 3.0);
+    painter.line_segment([arrow + egui::vec2(0.0, -7.0), tip], stroke);
+    for side in [-4.0, 4.0] {
+        painter.line_segment([arrow + egui::vec2(side, -1.0), tip], stroke);
+    }
+    painter.line_segment(
+        [
+            center + egui::vec2(-6.0, 8.0),
+            center + egui::vec2(6.0, 8.0),
+        ],
+        stroke,
+    );
+}
+
+fn control_icon(ui: &Ui, center: egui::Pos2, name: &str, color: Color32, hover: f32) {
+    if name == "↓" {
+        download_icon(ui.painter(), center, color, hover);
+    } else {
+        icon(ui.painter(), center, name, color);
+    }
 }
 
 pub fn icon(painter: &egui::Painter, center: egui::Pos2, name: &str, color: Color32) {
@@ -384,12 +440,16 @@ pub fn icon(painter: &egui::Painter, center: egui::Pos2, name: &str, color: Colo
                 ));
             }
         }
-        "↓" => {
-            line(point(0., -7.), point(0., 4.));
-            line(point(-4., 0.), point(0., 4.));
-            line(point(4., 0.), point(0., 4.));
-            line(point(-6., 7.), point(6., 7.));
+        "download-complete" => {
+            line(point(-6., 0.), point(-2., 4.));
+            line(point(-2., 4.), point(6., -5.));
         }
+        "download-pending" => {
+            painter.circle_stroke(center, 7.0, stroke);
+            line(point(0., -4.), center);
+            line(center, point(3., 2.));
+        }
+        "↓" => download_icon(painter, center, color, 0.0),
         "Ⅱ" => {
             for x in [-3.5, 3.5] {
                 painter.rect_filled(
@@ -529,23 +589,31 @@ pub fn transport_icon(
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, label)
     });
-    if badge || (enabled && (response.hovered() || response.has_focus())) {
+    let t = motion(
+        ui.ctx(),
+        response.id.with("transport-hover"),
+        enabled && (response.hovered() || response.has_focus()),
+        0.15,
+    );
+    if selected {
+        ui.painter()
+            .circle_filled(rect.center(), size * 0.5, p.selected);
+    } else if badge || t > 0.0 {
         ui.painter().circle_filled(
             rect.center(),
             size * 0.5,
-            if badge { p.selected } else { p.high },
+            p.high
+                .gamma_multiply(if badge { 0.35 + t * 0.65 } else { t }),
         );
     }
-    let tint = if badge {
+    let tint = if selected {
         p.on_selected
-    } else if selected {
-        p.primary
     } else if enabled {
         p.muted
     } else {
         p.muted.gamma_multiply(0.38)
     };
-    icon(ui.painter(), rect.center(), name, tint);
+    control_icon(ui, rect.center(), name, tint, t);
     response.on_hover_text(label).clicked()
 }
 
@@ -888,11 +956,18 @@ fn sized_icon_button(
         },
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    if enabled && (response.hovered() || response.has_focus()) {
-        ui.painter().rect_filled(rect, 8, p.high);
+    let hover = motion(
+        ui.ctx(),
+        response.id.with("icon-hover"),
+        enabled && (response.hovered() || response.has_focus()),
+        0.16,
+    );
+    if hover > 0.0 {
+        ui.painter()
+            .rect_filled(rect, 8, p.high.gamma_multiply(hover));
     }
-    icon(
-        ui.painter(),
+    control_icon(
+        ui,
         rect.center(),
         name,
         if enabled {
@@ -900,6 +975,7 @@ fn sized_icon_button(
         } else {
             p.muted.gamma_multiply(0.38)
         },
+        hover,
     );
     response.on_hover_text(label)
 }
@@ -1161,7 +1237,7 @@ pub fn hero(
 
 #[derive(Default)]
 pub struct Artwork {
-    seed: Option<u32>,
+    colors: Option<AlbumColors>,
     requested: Option<String>,
     pending: Option<std::sync::mpsc::Receiver<Option<DecodedArtwork>>>,
     texture: Option<egui::TextureHandle>,
@@ -1170,12 +1246,8 @@ pub struct Artwork {
 }
 
 impl Artwork {
-    pub fn seed_for(&self, url: Option<&str>) -> Option<u32> {
-        if self.requested.as_deref() == url {
-            self.seed
-        } else {
-            None
-        }
+    pub fn colors_for(&self, url: Option<&str>) -> Option<AlbumColors> {
+        self.colors.filter(|_| self.requested.as_deref() == url)
     }
 
     pub fn texture_for(&self, url: Option<&str>) -> Option<&egui::TextureHandle> {
@@ -1217,7 +1289,7 @@ impl Artwork {
         };
         self.pending = None;
         if let Some(decoded) = decoded {
-            self.seed = decoded.seed;
+            self.colors = Some(decoded.colors);
             self.texture =
                 Some(ctx.load_texture("cover-art", decoded.image, egui::TextureOptions::LINEAR));
             self.blurred = decoded
@@ -1241,7 +1313,7 @@ impl Artwork {
             self.pending = None;
             self.texture = None;
             self.blurred = None;
-            self.seed = None;
+            self.colors = None;
             self.retry_after = None;
         }
         if self.pending.is_none()
@@ -1316,44 +1388,107 @@ impl ArtworkCache {
         }
     }
 
-    pub fn seed_for(&self, url: Option<&str>) -> Option<u32> {
+    pub fn colors_for(&self, url: Option<&str>) -> Option<AlbumColors> {
         self.entries
             .get(url?)
-            .and_then(|(art, _)| art.seed_for(url))
+            .and_then(|(art, _)| art.colors_for(url))
     }
 }
 
 struct DecodedArtwork {
     image: egui::ColorImage,
-    seed: Option<u32>,
+    colors: AlbumColors,
     blurred: Option<egui::ColorImage>,
 }
 
-fn vibrant_seed(image: &image::DynamicImage) -> Option<u32> {
+#[derive(Clone, Copy)]
+pub struct AlbumColors {
+    seeds: [u32; 5],
+    count: usize,
+    pub colorfulness: f32,
+}
+
+impl AlbumColors {
+    pub fn seeds(&self) -> &[u32] {
+        &self.seeds[..self.count]
+    }
+}
+
+fn album_colors(image: &image::DynamicImage) -> AlbumColors {
+    #[derive(Clone, Copy, Default)]
+    struct Bucket {
+        sum: [f32; 3],
+        weight: f32,
+    }
+
     let pixels = image
         .resize_exact(32, 32, image::imageops::FilterType::Nearest)
         .to_rgba8();
-    let mut best = None;
-    let mut best_score = -1.0_f32;
+    let mut buckets = [Bucket::default(); 12];
+    let mut neutral = Bucket::default();
+    let mut differences = [0.0_f32; 2];
+    let mut squares = [0.0_f32; 2];
+    let mut opaque = 0.0_f32;
+
     for pixel in pixels.pixels() {
-        let [red, green, blue, alpha] = pixel.0;
+        let [r, g, b, a] = pixel.0;
+        if a < 128 {
+            continue;
+        }
+        let [red, green, blue] = [r, g, b].map(f32::from);
+        let axes = [(red - green).abs(), ((red + green) * 0.5 - blue).abs()];
+        for i in 0..2 {
+            differences[i] += axes[i];
+            squares[i] += axes[i] * axes[i];
+        }
+        opaque += 1.0;
         let max = red.max(green).max(blue);
         let min = red.min(green).min(blue);
-        if alpha == 0 || max == 0 {
+        if max < 32.0 || min > 235.0 {
             continue;
         }
-        let saturation = (max - min) as f32 / max as f32;
-        let brightness = max as f32 / 255.0;
-        if saturation < 0.25 || !(0.2..=0.96).contains(&brightness) {
-            continue;
+        let saturation = (max - min) / max;
+        let (bucket, weight) = if saturation >= 0.20 {
+            let argb = u32::from_be_bytes([255, r, g, b]);
+            let hue = mcu_hct::Hct::from_int(argb).hue();
+            (
+                &mut buckets[((hue / 30.0).round() as usize) % 12],
+                0.25 + saturation,
+            )
+        } else {
+            (&mut neutral, 1.0)
+        };
+        for (sum, channel) in bucket.sum.iter_mut().zip([red, green, blue]) {
+            *sum += channel * weight;
         }
-        let score = saturation * saturation * brightness;
-        if score > best_score {
-            best_score = score;
-            best = Some((u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue));
-        }
+        bucket.weight += weight;
     }
-    best
+
+    buckets.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+    let mut result = AlbumColors {
+        seeds: [0; 5],
+        count: 0,
+        colorfulness: 0.0,
+    };
+    if opaque > 0.0 {
+        let mean = differences.map(|sum| sum / opaque);
+        let variance =
+            squares[0] / opaque - mean[0].powi(2) + squares[1] / opaque - mean[1].powi(2);
+        result.colorfulness = variance.max(0.0).sqrt() + 0.3 * mean[0].hypot(mean[1]);
+    }
+    for bucket in buckets
+        .into_iter()
+        .chain([neutral])
+        .filter(|bucket| bucket.weight > 0.0)
+        .take(result.seeds.len())
+    {
+        let [r, g, b] = bucket
+            .sum
+            .map(|value| (value / bucket.weight).round() as u8);
+        result.seeds[result.count] = u32::from_be_bytes([0, r, g, b]);
+        result.count += 1;
+    }
+    result
 }
 
 fn fetch_artwork(url: &str, blur: bool, size: u32) -> Option<DecodedArtwork> {
@@ -1388,7 +1523,7 @@ fn decode_artwork(bytes: Vec<u8>, blur: bool, size: u32) -> Option<DecodedArtwor
     limits.max_alloc = Some(24 * 1024 * 1024);
     reader.limits(limits);
     let original = reader.decode().ok()?;
-    let seed = vibrant_seed(&original);
+    let colors = album_colors(&original);
     let decode = |rgba: image::RgbaImage| {
         egui::ColorImage::from_rgba_unmultiplied(
             [rgba.width() as usize, rgba.height() as usize],
@@ -1396,7 +1531,7 @@ fn decode_artwork(bytes: Vec<u8>, blur: bool, size: u32) -> Option<DecodedArtwor
         )
     };
     Some(DecodedArtwork {
-        seed,
+        colors,
         image: decode(original.thumbnail(size, size).to_rgba8()),
         blurred: blur.then(|| decode(original.thumbnail(64, 64).blur(4.0).to_rgba8())),
     })
@@ -1503,6 +1638,39 @@ pub fn settings_slider(
     false
 }
 
+pub fn color_swatch(ui: &mut Ui, label: &str, seed: u32, selected: bool) -> bool {
+    let p = theme::palette(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(31.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
+    let center = rect.center();
+    let fill = theme::rgb(seed);
+    ui.painter().circle_filled(center, 12.5, fill);
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter()
+            .circle_stroke(center, 14.5, Stroke::new(1.5_f32, p.text));
+    }
+    if selected {
+        let ink = if fill.r() as u32 * 2126 + fill.g() as u32 * 7152 + fill.b() as u32 * 722
+            > 1_500_000
+        {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        };
+        ui.painter().add(egui::Shape::line(
+            vec![
+                center + egui::vec2(-5.0, 0.0),
+                center + egui::vec2(-1.5, 3.5),
+                center + egui::vec2(5.5, -4.0),
+            ],
+            Stroke::new(2.0_f32, ink),
+        ));
+    }
+    response.on_hover_text(label).clicked()
+}
+
 pub fn settings_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let p = theme::palette(ui.ctx());
     let text = if selected {
@@ -1588,49 +1756,81 @@ pub fn switch(ui: &mut Ui, label: &str, checked: &mut bool) {
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *checked, label)
     });
+    let t = motion(ui.ctx(), response.id.with("switch"), *checked, 0.18);
+    let blend = |a: Color32, b: Color32| a.lerp_to_gamma(b, t);
     ui.painter().rect(
         rect,
         16,
-        if *checked { p.primary } else { p.highest },
-        if *checked {
-            Stroke::NONE
-        } else {
-            Stroke::new(2.0_f32, p.outline)
-        },
+        blend(p.highest, p.primary),
+        Stroke::new(2.0_f32, p.outline.gamma_multiply(1.0 - t)),
         egui::StrokeKind::Inside,
     );
     let center = egui::pos2(
-        if *checked {
-            rect.right() - 16.0
-        } else {
-            rect.left() + 16.0
-        },
+        egui::lerp((rect.left() + 16.0)..=(rect.right() - 16.0), t),
         rect.center().y,
     );
     ui.painter().circle_filled(
         center,
-        if *checked { 12.0 } else { 8.0 },
-        if *checked { p.on_primary } else { p.outline },
+        egui::lerp(8.0..=12.0, t),
+        blend(p.outline, p.on_primary),
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::vibrant_seed;
+    use super::album_colors;
     use image::{DynamicImage, Rgba, RgbaImage};
 
     #[test]
-    fn album_seed_ignores_neutral_and_nearly_white_pixels() {
-        let mut image = RgbaImage::from_pixel(32, 32, Rgba([235, 235, 235, 255]));
-        image.put_pixel(10, 10, Rgba([225, 18, 65, 255]));
-        image.put_pixel(11, 11, Rgba([0, 255, 0, 255]));
-        image.put_pixel(12, 12, Rgba([0, 0, 100, 0]));
-        assert_eq!(
-            vibrant_seed(&DynamicImage::ImageRgba8(image)),
-            Some(0xE11241)
+    fn sliding_library_keeps_content_size_and_reserves_only_visible_width() {
+        use super::*;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 600.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("animated-test")
+                    .exact_width(100.0)
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let mut child = motion_panel(
+                            ui,
+                            egui::vec2(200.0, 600.0),
+                            egui::Align2::RIGHT_TOP,
+                            Vec2::ZERO,
+                            0.5,
+                        );
+                        assert_eq!(child.max_rect().width(), 200.0);
+                        assert_eq!(child.clip_rect().width(), 100.0);
+                        child.label("Library");
+                    });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        assert_eq!(ui.max_rect().left(), 100.0);
+                    });
+            },
         );
+    }
+
+    #[test]
+    fn album_palette_uses_populated_hues_and_detects_neutral_art() {
+        let mut image = RgbaImage::from_pixel(32, 32, Rgba([24, 145, 235, 255]));
+        for x in 0..12 {
+            for y in 0..32 {
+                image.put_pixel(x, y, Rgba([225, 18, 65, 255]));
+            }
+        }
+        let colors = album_colors(&DynamicImage::ImageRgba8(image));
+        assert_eq!(colors.seeds(), [0x1891EB, 0xE11241]);
+        assert!(colors.colorfulness > 40.0);
         let neutral = RgbaImage::from_pixel(32, 32, Rgba([100, 100, 100, 255]));
-        assert_eq!(vibrant_seed(&DynamicImage::ImageRgba8(neutral)), None);
+        let colors = album_colors(&DynamicImage::ImageRgba8(neutral));
+        assert_eq!(colors.seeds(), [0x646464]);
+        assert_eq!(colors.colorfulness, 0.0);
     }
     #[test]
     fn png_and_webp_covers_render_and_supply_a_theme_seed() {
@@ -1641,7 +1841,7 @@ mod tests {
                 .write_to(&mut data, format)
                 .unwrap();
             let artwork = super::decode_artwork(data.into_inner(), true, 160).unwrap();
-            assert_eq!(artwork.seed, Some(0x1891EB));
+            assert_eq!(artwork.colors.seeds(), [0x1891EB]);
             assert!(artwork.blurred.is_some());
         }
     }

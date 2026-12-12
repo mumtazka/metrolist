@@ -6,7 +6,7 @@ use mcu_hct::Hct;
 use mcu_palettes::TonalPalette;
 
 pub const DEFAULT_SEED: u32 = 0xED5564;
-pub const SWATCHES: [(&str, u32); 8] = [
+pub const SWATCHES: &[(&str, u32)] = &[
     ("Red", DEFAULT_SEED),
     ("Blue", 0x2196F3),
     ("Green", 0x4CAF50),
@@ -15,7 +15,85 @@ pub const SWATCHES: [(&str, u32); 8] = [
     ("Teal", 0x00BCD4),
     ("Pink", 0xE91E63),
     ("Gray", 0x607D8B),
+    ("Rose", 0xF06292),
+    ("Berry", 0xAD1457),
+    ("Coral", 0xFF7043),
+    ("Apricot", 0xFFAB91),
+    ("Amber", 0xFFC107),
+    ("Sand", 0xC8A873),
+    ("Lime", 0x9ACA32),
+    ("Olive", 0x827717),
+    ("Forest", 0x2E7D32),
+    ("Mint", 0x54C8A5),
+    ("Jade", 0x008A70),
+    ("Sky", 0x5CBFFF),
+    ("Ocean", 0x0077B6),
+    ("Indigo", 0x5654D4),
+    ("Lavender", 0xB39DDB),
+    ("Orchid", 0xC77DDC),
+    ("Stone", 0x827972),
+    ("Silver", 0xC2CBD4),
 ];
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum Scheme {
+    #[default]
+    Auto,
+    TonalSpot,
+    Content,
+    Expressive,
+    Fidelity,
+    FruitSalad,
+    Monochrome,
+    Neutral,
+    Rainbow,
+    Vibrant,
+}
+
+impl Scheme {
+    pub const ALL: [Self; 10] = [
+        Self::Auto,
+        Self::TonalSpot,
+        Self::Content,
+        Self::Expressive,
+        Self::Fidelity,
+        Self::FruitSalad,
+        Self::Monochrome,
+        Self::Neutral,
+        Self::Rainbow,
+        Self::Vibrant,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::TonalSpot => "Tonal Spot",
+            Self::Content => "Content",
+            Self::Expressive => "Expressive",
+            Self::Fidelity => "Fidelity",
+            Self::FruitSalad => "Fruit Salad",
+            Self::Monochrome => "Monochrome",
+            Self::Neutral => "Neutral",
+            Self::Rainbow => "Rainbow",
+            Self::Vibrant => "Vibrant",
+        }
+    }
+
+    pub fn variant(self, colorfulness: Option<f32>) -> Variant {
+        match self {
+            Self::Auto if colorfulness.is_some_and(|value| value < 40.0) => Variant::Neutral,
+            Self::Auto | Self::TonalSpot => Variant::TonalSpot,
+            Self::Content => Variant::Content,
+            Self::Expressive => Variant::Expressive,
+            Self::Fidelity => Variant::Fidelity,
+            Self::FruitSalad => Variant::FruitSalad,
+            Self::Monochrome => Variant::Monochrome,
+            Self::Neutral => Variant::Neutral,
+            Self::Rainbow => Variant::Rainbow,
+            Self::Vibrant => Variant::Vibrant,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -29,6 +107,8 @@ pub struct Palette {
     pub text: Color32,
     pub muted: Color32,
     pub primary: Color32,
+    pub secondary: Color32,
+    pub tertiary: Color32,
     pub selected: Color32,
     pub on_primary: Color32,
     pub on_selected: Color32,
@@ -36,11 +116,17 @@ pub struct Palette {
 
 impl Palette {
     pub fn new(seed: u32, pure_black: bool) -> Self {
+        Self::with_variant(seed, pure_black, Variant::TonalSpot)
+    }
+
+    fn with_variant(seed: u32, pure_black: bool, variant: Variant) -> Self {
         // The Kotlin call uses primary=seed, which overrides the primary palette
         // while keeping Tonal Spot for the remaining palettes.
         let source = Hct::from_int(seed | 0xFF000000);
-        let mut options = DynamicSchemeOptions::new(source, Variant::TonalSpot, 0.0, true);
-        options.primary_palette = Some(TonalPalette::from_hct(source));
+        let mut options = DynamicSchemeOptions::new(source, variant, 0.0, true);
+        if variant == Variant::TonalSpot {
+            options.primary_palette = Some(TonalPalette::from_hct(source));
+        }
         let scheme = DynamicScheme::new(options);
         let role = |value: DynamicColor| rgb(value.get_argb(&scheme));
         let surface = |black, material| {
@@ -61,6 +147,8 @@ impl Palette {
             text: role(Roles::on_surface()),
             muted: role(Roles::on_surface_variant()),
             primary: role(Roles::primary()),
+            secondary: role(Roles::secondary()),
+            tertiary: role(Roles::tertiary()),
             selected: role(Roles::primary_container()),
             on_primary: role(Roles::on_primary()),
             on_selected: role(Roles::on_primary_container()),
@@ -128,18 +216,20 @@ pub struct AnimatedPalette {
     pure_black: bool,
     started: std::time::Instant,
     floating: Palette,
+    variant: Variant,
 }
 
 impl AnimatedPalette {
-    pub fn new(ctx: &egui::Context, seed: u32, pure_black: bool) -> Self {
-        Palette::new(seed, pure_black).apply(ctx);
+    pub fn new(ctx: &egui::Context, seed: u32, pure_black: bool, variant: Variant) -> Self {
+        Palette::with_variant(seed, pure_black, variant).apply(ctx);
         Self {
             shown: seed,
             origin: seed,
             target: seed,
             pure_black,
             started: std::time::Instant::now(),
-            floating: Palette::new(seed, false),
+            floating: Palette::with_variant(seed, false, variant),
+            variant,
         }
     }
 
@@ -147,15 +237,19 @@ impl AnimatedPalette {
         self.target
     }
 
+    pub fn variant(&self) -> Variant {
+        self.variant
+    }
+
     pub fn accent(&self) -> Color32 {
-        rgb(self.shown)
+        self.floating.primary
     }
 
     pub fn floating(&self) -> Palette {
         self.floating
     }
 
-    pub fn update(&mut self, ctx: &egui::Context, seed: u32, pure_black: bool) {
+    pub fn update(&mut self, ctx: &egui::Context, seed: u32, pure_black: bool, variant: Variant) {
         if seed != self.target {
             self.origin = self.shown;
             self.target = seed;
@@ -168,13 +262,14 @@ impl AnimatedPalette {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
             blend_seed(self.origin, self.target, fast_out_slow_in(elapsed))
         };
-        if next != self.shown || self.pure_black != pure_black {
-            if next != self.shown {
-                self.floating = Palette::new(next, false);
+        if next != self.shown || self.pure_black != pure_black || self.variant != variant {
+            if next != self.shown || self.variant != variant {
+                self.floating = Palette::with_variant(next, false, variant);
             }
             self.shown = next;
             self.pure_black = pure_black;
-            Palette::new(next, pure_black).apply(ctx);
+            self.variant = variant;
+            Palette::with_variant(next, pure_black, variant).apply(ctx);
         }
     }
 }
@@ -198,6 +293,18 @@ fn fast_out_slow_in(fraction: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_tracks_artwork_colorfulness_and_schemes_change_accent_roles() {
+        assert_eq!(Scheme::Auto.variant(Some(20.0)), Variant::Neutral);
+        assert_eq!(Scheme::Auto.variant(Some(70.0)), Variant::TonalSpot);
+        assert_eq!(Scheme::Auto.variant(None), Variant::TonalSpot);
+        let expressive = Palette::with_variant(DEFAULT_SEED, false, Variant::Expressive);
+        let monochrome = Palette::with_variant(DEFAULT_SEED, false, Variant::Monochrome);
+        assert_ne!(expressive.primary, monochrome.primary);
+        assert_ne!(expressive.secondary, expressive.tertiary);
+        assert_eq!(monochrome.primary.r(), monochrome.primary.b());
+    }
 
     #[test]
     fn matches_materialkolor_tonal_spot_reference_roles() {
