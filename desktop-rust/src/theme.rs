@@ -95,7 +95,7 @@ impl Scheme {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Palette {
     pub background: Color32,
     pub low: Color32,
@@ -109,6 +109,8 @@ pub struct Palette {
     pub primary: Color32,
     pub secondary: Color32,
     pub tertiary: Color32,
+    pub secondary_container: Color32,
+    pub tertiary_container: Color32,
     pub selected: Color32,
     pub on_primary: Color32,
     pub on_selected: Color32,
@@ -120,17 +122,21 @@ impl Palette {
     }
 
     fn with_variant(seed: u32, pure_black: bool, variant: Variant) -> Self {
+        Self::material(seed, pure_black, variant, true)
+    }
+
+    fn material(seed: u32, pure_black: bool, variant: Variant, dark: bool) -> Self {
         // The Kotlin call uses primary=seed, which overrides the primary palette
         // while keeping Tonal Spot for the remaining palettes.
         let source = Hct::from_int(seed | 0xFF000000);
-        let mut options = DynamicSchemeOptions::new(source, variant, 0.0, true);
+        let mut options = DynamicSchemeOptions::new(source, variant, 0.0, dark);
         if variant == Variant::TonalSpot {
             options.primary_palette = Some(TonalPalette::from_hct(source));
         }
         let scheme = DynamicScheme::new(options);
         let role = |value: DynamicColor| rgb(value.get_argb(&scheme));
         let surface = |black, material| {
-            if pure_black {
+            if pure_black && dark {
                 rgb(black)
             } else {
                 role(material)
@@ -149,6 +155,8 @@ impl Palette {
             primary: role(Roles::primary()),
             secondary: role(Roles::secondary()),
             tertiary: role(Roles::tertiary()),
+            secondary_container: role(Roles::secondary_container()),
+            tertiary_container: role(Roles::tertiary_container()),
             selected: role(Roles::primary_container()),
             on_primary: role(Roles::on_primary()),
             on_selected: role(Roles::on_primary_container()),
@@ -157,6 +165,14 @@ impl Palette {
 
     pub fn apply(self, ctx: &egui::Context) {
         let mut style = (*ctx.style()).clone();
+        let dark = self.text.r() > self.background.r();
+        if style.visuals.dark_mode != dark {
+            style.visuals = if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            };
+        }
         style.visuals.panel_fill = self.background;
         style.visuals.window_fill = self.container;
         style.visuals.extreme_bg_color = self.low;
@@ -210,6 +226,8 @@ fn blend_seed(from: u32, to: u32, fraction: f32) -> u32 {
 }
 
 pub struct AnimatedPalette {
+    external: Option<Palette>,
+    dark: bool,
     shown: u32,
     origin: u32,
     target: u32,
@@ -223,6 +241,8 @@ impl AnimatedPalette {
     pub fn new(ctx: &egui::Context, seed: u32, pure_black: bool, variant: Variant) -> Self {
         Palette::with_variant(seed, pure_black, variant).apply(ctx);
         Self {
+            external: None,
+            dark: true,
             shown: seed,
             origin: seed,
             target: seed,
@@ -249,32 +269,78 @@ impl AnimatedPalette {
         self.floating
     }
 
-    pub fn update(&mut self, ctx: &egui::Context, seed: u32, pure_black: bool, variant: Variant) {
+    pub fn external_palette(
+        &mut self,
+        ctx: &egui::Context,
+        external: Option<Palette>,
+        dark: bool,
+        black: bool,
+    ) -> bool {
+        if let Some(mut palette) = external {
+            if self.external != external || self.dark != dark || self.pure_black != black {
+                self.floating = palette;
+                if dark && black {
+                    palette.background = rgb(0);
+                    palette.low = rgb(0x0a0a0a);
+                    palette.container = rgb(0x121212);
+                    palette.high = rgb(0x1e1e1e);
+                    palette.highest = rgb(0x282828);
+                }
+                palette.apply(ctx);
+                self.external = external;
+                self.dark = dark;
+                self.pure_black = black;
+            }
+            return true;
+        }
+        if self.external.take().is_some() {
+            self.dark = !dark;
+        }
+        false
+    }
+
+    pub fn update(
+        &mut self,
+        ctx: &egui::Context,
+        seed: u32,
+        pure_black: bool,
+        variant: Variant,
+        dark: bool,
+        animate: bool,
+    ) {
         if seed != self.target {
             self.origin = self.shown;
             self.target = seed;
             self.started = std::time::Instant::now();
         }
         let elapsed = self.started.elapsed().as_secs_f32() / 0.6;
-        let next = if elapsed >= 1.0 || self.origin == self.target {
+        let next = if !animate || elapsed >= 1.0 || self.origin == self.target {
             self.target
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
             blend_seed(self.origin, self.target, fast_out_slow_in(elapsed))
         };
-        if next != self.shown || self.pure_black != pure_black || self.variant != variant {
-            if next != self.shown || self.variant != variant {
-                self.floating = Palette::with_variant(next, false, variant);
+        if self.dark != dark
+            || next != self.shown
+            || self.pure_black != pure_black
+            || self.variant != variant
+        {
+            if self.dark != dark || next != self.shown || self.variant != variant {
+                self.floating = Palette::material(next, false, variant, dark);
             }
             self.shown = next;
             self.pure_black = pure_black;
             self.variant = variant;
-            Palette::with_variant(next, pure_black, variant).apply(ctx);
+            self.dark = dark;
+            Palette::material(next, pure_black, variant, dark).apply(ctx);
         }
     }
 }
 
-fn fast_out_slow_in(fraction: f32) -> f32 {
+pub fn fast_out_slow_in(fraction: f32) -> f32 {
+    if fraction <= 0. || fraction >= 1. {
+        return fraction.clamp(0., 1.);
+    }
     let bezier = |t: f32, a: f32, b: f32| {
         let r = 1.0 - t;
         3.0 * r * r * t * a + 3.0 * r * t * t * b + t * t * t
@@ -341,4 +407,12 @@ mod tests {
         assert_eq!(black.high, rgb(0x1E1E1E));
         assert_eq!(black.primary, Palette::new(0x2196F3, false).primary);
     }
+}
+
+#[test]
+fn motion_reaches_exact_endpoints() {
+    assert_eq!(fast_out_slow_in(0.), 0.);
+    assert_eq!(fast_out_slow_in(1.), 1.);
+    let samples = (0..=100).map(|i| fast_out_slow_in(i as f32 / 100.));
+    assert!(samples.is_sorted());
 }

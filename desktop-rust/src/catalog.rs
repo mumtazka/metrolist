@@ -343,7 +343,7 @@ fn collect_sections(value: &Value, output: &mut Vec<Section>) {
     }
 }
 
-fn parse_duration(label: &str) -> Option<u64> {
+pub(crate) fn parse_duration(label: &str) -> Option<u64> {
     let (minutes, seconds) = label.rsplit_once(':')?;
     let seconds: u64 = seconds.parse().ok()?;
     if seconds >= 60 {
