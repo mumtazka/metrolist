@@ -33,9 +33,9 @@ impl Desktop {
         let track = self.current_track.clone();
         let art = track.as_ref().and_then(|track| track.artwork.as_deref());
         let bounds = ui.max_rect().shrink(14.);
-        let width = bounds.width().clamp(1., 560.);
-        let side = width.min((bounds.height() - 238.).max(120.));
-        if studio::header_button(ui, "‹", "Back", true, false) {
+        let width = bounds.width().clamp(1., 640.);
+        let side = (width * 0.84).min((bounds.height() - 330.0).max(104.0));
+        if studio::header_button(ui, "←", "Back", true, false) {
             self.expanded = false;
         }
         egui::ScrollArea::vertical()
@@ -43,7 +43,7 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.set_width(width);
-                    ui.add_space(6.);
+                    ui.add_space(if bounds.height() > 720.0 { 30.0 } else { 8.0 });
                     let (cover, response) =
                         ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
                     if let Some(texture) = self.album_art.texture_for(art) {
@@ -55,7 +55,7 @@ impl Desktop {
                     if response.on_hover_text("Collapse player").clicked() {
                         self.expanded = false;
                     }
-                    ui.add_space(10.);
+                    ui.add_space(if bounds.height() > 720.0 { 48.0 } else { 16.0 });
                     ui.horizontal(|ui| {
                         let room = ui.available_width() - 92.;
                         ui.allocate_ui_with_layout(
@@ -117,29 +117,25 @@ impl Desktop {
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.add_space(((ui.available_width() - 232.) / 2.).max(0.));
-                        if studio::transport_icon(
+                        ui.add_space(((ui.available_width() - 284.) / 2.).max(0.));
+                        if studio::expressive_skip_button(
                             ui,
-                            "previous",
+                            "SkipPrevious",
                             &self.previous_track_label(),
-                            40.,
+                            52.0,
                             self.active || !self.played.is_empty(),
-                            false,
-                            false,
                         ) {
                             self.play_previous();
                         }
-                        if studio::labeled_play_button(ui, p, playing) {
+                        if studio::expressive_play_button(ui, p, playing, 168.0, 62.0) {
                             self.toggle_playback();
                         }
-                        if studio::transport_icon(
+                        if studio::expressive_skip_button(
                             ui,
-                            "next",
+                            "SkipNext",
                             &self.next_track_label(),
-                            40.,
+                            52.0,
                             self.can_play_next(),
-                            false,
-                            false,
                         ) {
                             self.play_next();
                         }

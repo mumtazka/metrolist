@@ -89,12 +89,6 @@ pub fn configure_fonts(ctx: &egui::Context, custom: Option<Vec<u8>>) {
     ctx.set_fonts(fonts);
 }
 
-pub fn panel(fill: Color32, x: i8, y: i8) -> Frame {
-    Frame::new()
-        .fill(fill)
-        .inner_margin(Margin::symmetric(x, y))
-}
-
 pub fn motion(ctx: &egui::Context, id: egui::Id, target: bool, duration: f32) -> f32 {
     if ctx.style().animation_time == 0.0 {
         return if target { 1.0 } else { 0.0 };
@@ -204,6 +198,44 @@ fn transformed_icon(
     scale: Vec2,
     angle: f32,
 ) {
+    let symbol = match name {
+        "history" => Some("History"),
+        "statistics" => Some("Statistics"),
+        "⌕" => Some("Search"),
+        "‹" => Some("ArrowLeft"),
+        "›" => Some("ArrowRight"),
+        "←" => Some("ArrowBack"),
+        "→" => Some("ArrowForward"),
+        "previous" => Some("SkipPrevious"),
+        "next" => Some("SkipNext"),
+        "shuffle" => Some("Shuffle"),
+        "repeat" => Some("Repeat"),
+        "repeat-one" => Some("RepeatOne"),
+        "volume" => Some("VolumeUp"),
+        "volume-soft" => Some("VolumeDown"),
+        "mute" => Some("VolumeMute"),
+        "info" => Some("Info"),
+        "queue" => Some("QueueMusic"),
+        "lyrics" => Some("Lyrics"),
+        "heart-outline" => Some("FavoriteBorder"),
+        "♥" => Some("Favorite"),
+        "playlist-add" => Some("PlaylistAdd"),
+        "note" | "♫" => Some("MusicNote"),
+        "▶" => Some("PlayArrow"),
+        "Ⅱ" => Some("Pause"),
+        "⚙" => Some("Settings"),
+        "trash" => Some("Delete"),
+        "edit" => Some("Edit"),
+        "↻" => Some("Refresh"),
+        "⌂" => Some("Home"),
+        "•••" => Some("MoreVert"),
+        _ => None,
+    };
+    if symbol.is_some_and(|glyph| {
+        material::paint_transformed(painter, center, glyph, 24.0, color, scale, angle)
+    }) {
+        return;
+    }
     let stroke = Stroke::new(1.6_f32, color);
     let rotation = egui::emath::Rot2::from_angle(angle);
     let point = |x: f32, y: f32| center + rotation * (egui::vec2(x, y) * scale);
@@ -283,11 +315,8 @@ fn transformed_icon(
             line(point(2.5, -6.5), point(5., -4.));
             line(point(-2.5, 6.5), point(-5., 4.));
             if name == "repeat-one" {
-                let galley = painter.layout_no_wrap(
-                    "1".into(),
-                    FontId::proportional(7.0 * scale.y),
-                    color,
-                );
+                let galley =
+                    painter.layout_no_wrap("1".into(), FontId::proportional(7.0 * scale.y), color);
                 painter.add(
                     egui::epaint::TextShape::new(center - galley.size() * 0.5, galley, color)
                         .with_angle_and_anchor(angle, egui::Align2::CENTER_CENTER),
@@ -581,40 +610,106 @@ fn transformed_icon(
 }
 
 pub fn labeled_play_button(ui: &mut Ui, p: theme::Palette, playing: bool) -> bool {
+    expressive_play_button(ui, p, playing, 128.0, 46.0)
+}
+
+pub fn expressive_play_button(
+    ui: &mut Ui,
+    p: theme::Palette,
+    playing: bool,
+    width: f32,
+    height: f32,
+) -> bool {
     let label = if playing { "Pause" } else { "Play" };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(128., 46.), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let hover = motion(
         ui.ctx(),
         response.id.with("hover"),
-        response.hovered(),
+        response.hovered() || response.has_focus(),
         0.16,
     );
     let pressed = motion(
         ui.ctx(),
         response.id.with("pressed"),
         response.is_pointer_button_down_on(),
-        0.1,
+        0.10,
     );
-    ui.painter()
-        .rect_filled(rect.expand(1.5 * hover - 2. * pressed), 23, p.primary);
-    icon(
-        ui.painter(),
-        rect.center() - Vec2::new(24., 0.),
-        if playing { "Ⅱ" } else { "▶" },
+    let corner = if playing { 20 } else { (height * 0.5) as u8 };
+    ui.painter().rect_filled(
+        rect.shrink(2.0 * pressed),
+        corner,
+        p.primary.lerp_to_gamma(p.on_primary, hover * 0.08),
+    );
+    let text = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(if height > 50.0 { 22.0 } else { 18.0 }),
         p.on_primary,
     );
-    ui.painter().text(
-        rect.center() + Vec2::new(11., 0.),
-        egui::Align2::CENTER_CENTER,
-        label,
-        FontId::new(15., bold_family()),
+    let glyph = 24.0_f32;
+    let start = rect.center().x - (text.size().x + glyph + 10.0) * 0.5;
+    material_icon(
+        ui.painter(),
+        egui::pos2(start + glyph * 0.5, rect.center().y),
+        if playing { "Pause" } else { "PlayArrow" },
+        glyph,
+        p.on_primary,
+    );
+    ui.painter().galley(
+        egui::pos2(start + glyph + 10.0, rect.center().y - text.size().y * 0.5),
+        text,
         p.on_primary,
     );
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(label)
         .clicked()
+}
+
+pub fn expressive_skip_button(
+    ui: &mut Ui,
+    glyph: &str,
+    label: &str,
+    size: f32,
+    enabled: bool,
+) -> bool {
+    let p = theme::palette(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(size),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let hover = motion(
+        ui.ctx(),
+        response.id,
+        enabled && (response.hovered() || response.has_focus()),
+        0.18,
+    );
+    ui.painter().circle_filled(
+        rect.center(),
+        size * 0.5,
+        if enabled {
+            p.selected.lerp_to_gamma(p.highest, hover * 0.25)
+        } else {
+            p.high
+        },
+    );
+    material_icon(
+        ui.painter(),
+        rect.center(),
+        glyph,
+        28.0,
+        if enabled {
+            p.on_selected
+        } else {
+            p.muted.gamma_multiply(0.38)
+        },
+    );
+    response.on_hover_text(label).clicked()
 }
 
 pub fn play_button(
@@ -674,7 +769,15 @@ fn play_button_impl(
     } else {
         palette.muted.gamma_multiply(0.38)
     };
-    if exact && material_icon(ui.painter(), rect.center(), if playing { "Pause" } else { "PlayArrow" }, 28.0, ink) {
+    if exact
+        && material_icon(
+            ui.painter(),
+            rect.center(),
+            if playing { "Pause" } else { "PlayArrow" },
+            28.0,
+            ink,
+        )
+    {
         return response.on_hover_text(label).clicked();
     }
     if circle && playing {
@@ -722,7 +825,7 @@ pub fn shared_transport_icon(
         "next" => Some(("SkipNext", 28.0)),
         "info" => Some(("Info", 19.0)),
         "queue" => Some(("QueueMusic", 19.0)),
-        "lyrics" => Some(("Mic", 19.0)),
+        "lyrics" => Some(("Lyrics", 24.0)),
         "download-complete" => Some(("DownloadDone", 20.0)),
         "↓" => Some(("Download", 20.0)),
         "mute" => Some(("VolumeMute", 19.0)),
@@ -735,7 +838,13 @@ pub fn shared_transport_icon(
 
 pub fn shared_like_button(ui: &mut Ui, liked: bool, label: &str) -> bool {
     transport_icon_impl(
-        ui, if liked { "♥" } else { "heart-outline" }, label, 36.0, true, false, false,
+        ui,
+        if liked { "♥" } else { "heart-outline" },
+        label,
+        36.0,
+        true,
+        false,
+        false,
         Some((if liked { "Favorite" } else { "FavoriteBorder" }, 22.0)),
     )
 }
@@ -773,7 +882,11 @@ fn transport_icon_impl(
     if selected && !compose_download {
         ui.painter().circle_filled(
             rect.center(),
-            if compose_badge { (size * 0.5).min(16.0) } else { size * 0.5 },
+            if compose_badge {
+                (size * 0.5).min(16.0)
+            } else {
+                size * 0.5
+            },
             p.selected,
         );
     } else if badge || t > 0.0 {
@@ -793,7 +906,9 @@ fn transport_icon_impl(
     } else {
         p.muted.gamma_multiply(0.38)
     };
-    if !glyph.is_some_and(|(icon, size)| material_icon(ui.painter(), rect.center(), icon, size, tint)) {
+    if !glyph
+        .is_some_and(|(icon, size)| material_icon(ui.painter(), rect.center(), icon, size, tint))
+    {
         control_icon(ui, rect.center(), name, tint, t);
     }
     response.on_hover_text(label).clicked()
@@ -1524,15 +1639,29 @@ pub fn brand(ui: &mut Ui) -> bool {
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Metrolist Home")
     });
-    let hover = motion(ui.ctx(), response.id.with("brand-hover"), response.hovered() || response.has_focus(), 0.15);
-    ui.painter().rect_filled(rect, 6, p.high.gamma_multiply(hover));
+    let hover = motion(
+        ui.ctx(),
+        response.id.with("brand-hover"),
+        response.hovered() || response.has_focus(),
+        0.15,
+    );
+    ui.painter()
+        .rect_filled(rect, 6, p.high.gamma_multiply(hover));
     let badge =
         egui::Rect::from_center_size(rect.left_center() + Vec2::new(18.5, 0.0), Vec2::splat(29.0));
     ui.painter().rect_filled(badge, 7, p.primary);
-    material_icon(ui.painter(), badge.center(), "MusicNote", 18.0, p.on_primary);
+    material_icon(
+        ui.painter(),
+        badge.center(),
+        "MusicNote",
+        18.0,
+        p.on_primary,
+    );
     let text_at = rect.left_center() + Vec2::new(41.0, -title.size().y * 0.5);
     ui.painter().galley(text_at, title, p.text);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 pub fn history_arrow(ui: &mut Ui, back: bool, enabled: bool) -> bool {
@@ -1540,14 +1669,31 @@ pub fn history_arrow(ui: &mut Ui, back: bool, enabled: bool) -> bool {
     let label = if back { "Back" } else { "Forward" };
     let (rect, response) = ui.allocate_exact_size(
         Vec2::splat(36.0),
-        if enabled { Sense::click() } else { Sense::hover() },
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    let hover = motion(ui.ctx(), response.id.with("history-hover"), enabled && (response.hovered() || response.has_focus()), 0.15);
-    ui.painter().circle_filled(rect.center(), 18.0, p.high.gamma_multiply(hover));
+    let hover = motion(
+        ui.ctx(),
+        response.id.with("history-hover"),
+        enabled && (response.hovered() || response.has_focus()),
+        0.15,
+    );
+    ui.painter()
+        .circle_filled(rect.center(), 18.0, p.high.gamma_multiply(hover));
     material_icon(
-        ui.painter(), rect.center(), if back { "ArrowBack" } else { "ArrowForward" }, 20.0,
-        if enabled { p.text } else { p.text.gamma_multiply(0.38) },
+        ui.painter(),
+        rect.center(),
+        if back { "ArrowBack" } else { "ArrowForward" },
+        20.0,
+        if enabled {
+            p.text
+        } else {
+            p.text.gamma_multiply(0.38)
+        },
     );
     response.on_hover_text(label).clicked()
 }
@@ -1619,6 +1765,96 @@ pub fn record(ui: &mut Ui) {
         .circle_filled(rect.center(), radius * 0.31, p.primary);
     ui.painter()
         .circle_filled(rect.center(), radius * 0.043, p.background);
+}
+
+pub fn artwork_tile(
+    ui: &Ui,
+    rect: egui::Rect,
+    response: &egui::Response,
+    title: &str,
+    texture: Option<&egui::TextureHandle>,
+    artist: bool,
+    playing: bool,
+    side: f32,
+) {
+    let p = theme::palette(ui.ctx());
+    let radius = if artist {
+        (side * 0.5).floor() as u8
+    } else {
+        12
+    };
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    if let Some(texture) = texture {
+        rounded_artwork(ui, rect, texture, radius);
+    } else {
+        painter.rect_filled(rect, radius, p.high);
+        material_icon(
+            &painter,
+            rect.center(),
+            if artist { "Person" } else { "MusicNote" },
+            side.min(80.0) * 0.65,
+            p.muted,
+        );
+    }
+    // Bottom scrim is an alpha gradient matching the artwork-overlay title treatment.
+    let bottom = rect.bottom();
+    let top = bottom - 48.0_f32.min(rect.height() * 0.42);
+    let mut mesh = egui::Mesh::default();
+    for step in 0..=16 {
+        let fraction = step as f32 / 16.0;
+        let y = egui::lerp(top..=bottom, fraction);
+        let inset = if artist {
+            let half = rect.width() * 0.5;
+            half - (half * half - (y - rect.center().y).powi(2))
+                .max(0.0)
+                .sqrt()
+        } else {
+            let r = radius as f32;
+            let offset = (y - (bottom - r)).max(0.0);
+            r - (r * r - offset * offset).max(0.0).sqrt()
+        };
+        let color = Color32::from_black_alpha((fraction * 225.0) as u8);
+        mesh.colored_vertex(egui::pos2(rect.left() + inset, y), color);
+        mesh.colored_vertex(egui::pos2(rect.right() - inset, y), color);
+        if step > 0 {
+            let i = step * 2;
+            mesh.add_triangle(i - 2, i - 1, i + 1);
+            mesh.add_triangle(i - 2, i + 1, i);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    let mut text = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        FontId::new(14.0, bold_family()),
+        Color32::WHITE,
+    );
+    text.wrap.max_width = (rect.width() - 16.0).max(1.0);
+    text.wrap.max_rows = 1;
+    text.wrap.break_anywhere = true;
+    let galley = painter.layout_job(text);
+    painter.galley(
+        egui::pos2(rect.left() + 8.0, rect.bottom() - galley.size().y - 6.0),
+        galley,
+        Color32::WHITE,
+    );
+    let hover = motion(
+        ui.ctx(),
+        response.id.with("tile-hover"),
+        response.hovered() || response.has_focus(),
+        0.18,
+    );
+    if playing || hover > 0.0 {
+        let t = if playing { 1.0 } else { hover };
+        painter.circle_filled(rect.center(), 24.0, p.selected.gamma_multiply(t));
+        material_icon(
+            &painter,
+            rect.center(),
+            if playing { "Pause" } else { "PlayArrow" },
+            28.0,
+            p.on_selected.gamma_multiply(t),
+        );
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
 }
 
 pub fn rounded_artwork(
@@ -1699,7 +1935,9 @@ pub fn hero(
             job.wrap.max_rows = 1;
             painter.layout_job(job)
         });
-    let text_height = eyebrow.size().y + 7.0 + title.size().y
+    let text_height = eyebrow.size().y
+        + 7.0
+        + title.size().y
         + artist.as_ref().map_or(0.0, |artist| 7.0 + artist.size().y);
     let mut top = rect.center().y - (text_height + 10.0 + 40.0) * 0.5;
     for (galley, color) in [(eyebrow, p.primary), (title, p.text)]
@@ -1724,13 +1962,32 @@ pub fn hero(
     );
     let response = ui.interact(button, hero_response.id.with("feature"), Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    let hovered = motion(ui.ctx(), response.id.with("hover"), response.hovered() || response.has_focus(), 0.15);
-    let pressed = response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
-    painter.rect_filled(button, 7, p.primary.lerp_to_gamma(p.on_selected, hovered * 0.12));
+    let hovered = motion(
+        ui.ctx(),
+        response.id.with("hover"),
+        response.hovered() || response.has_focus(),
+        0.15,
+    );
+    let pressed = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked();
+    painter.rect_filled(
+        button,
+        7,
+        p.primary.lerp_to_gamma(p.on_selected, hovered * 0.12),
+    );
     let painter = painter.with_clip_rect(button.intersect(ui.clip_rect()));
-    icon(&painter, egui::pos2(button.left() + 23.5, button.center().y), glyph, p.on_primary);
+    icon(
+        &painter,
+        egui::pos2(button.left() + 23.5, button.center().y),
+        glyph,
+        p.on_primary,
+    );
     painter.galley(
-        egui::pos2(button.left() + 40.0, button.center().y - text.size().y * 0.5),
+        egui::pos2(
+            button.left() + 40.0,
+            button.center().y - text.size().y * 0.5,
+        ),
         text,
         p.on_primary,
     );
@@ -1779,6 +2036,13 @@ pub struct Artwork {
 }
 
 impl Artwork {
+    #[cfg(debug_assertions)]
+    pub fn qa_set(&mut self, url: &str, texture: egui::TextureHandle) {
+        self.requested = Some(url.to_owned());
+        self.texture = Some(texture);
+        self.pending = None;
+    }
+
     pub fn colors_for(&self, url: Option<&str>) -> Option<AlbumColors> {
         self.colors.filter(|_| self.requested.as_deref() == url)
     }
@@ -1876,6 +2140,63 @@ pub struct ArtworkCache {
 }
 
 impl ArtworkCache {
+    #[cfg(debug_assertions)]
+    pub fn qa_insert(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        index: usize,
+    ) -> egui::TextureHandle {
+        let palettes = [
+            ([18, 45, 90], [19, 125, 204]),
+            ([80, 32, 67], [221, 123, 133]),
+            ([33, 67, 58], [151, 201, 136]),
+            ([40, 29, 83], [150, 106, 213]),
+            ([92, 47, 17], [245, 181, 76]),
+            ([15, 67, 79], [77, 186, 179]),
+            ([55, 43, 42], [198, 151, 120]),
+        ];
+        let (base, accent) = palettes[index % palettes.len()];
+        let mut pixels = Vec::with_capacity(160 * 160);
+        let phase = index as f32 * 0.37;
+        for y in 0..160 {
+            for x in 0..160 {
+                let u = x as f32 / 160.0;
+                let v = y as f32 / 160.0;
+                let dx = u - 0.5;
+                let dy = v - 0.5;
+                let distance = (dx * dx + dy * dy).sqrt();
+                let stripe = ((u * 4.5 + v * 2.0 + phase).sin() * 0.5 + 0.5).powf(1.6);
+                let ring = if (distance - (0.25 + (index % 3) as f32 * 0.06)).abs() < 0.04 {
+                    0.92
+                } else {
+                    0.0
+                };
+                let f = (stripe * 0.55 + ring + (1.0 - v) * 0.09).clamp(0.0, 1.0);
+                let chan =
+                    |i: usize| (base[i] as f32 + (accent[i] as f32 - base[i] as f32) * f) as u8;
+                pixels.push(Color32::from_rgb(chan(0), chan(1), chan(2)));
+            }
+        }
+        let texture = ctx.load_texture(
+            format!("QA synthetic cover {index}"),
+            egui::ColorImage::new([160, 160], pixels),
+            egui::TextureOptions::LINEAR,
+        );
+        self.entries.insert(
+            url.to_owned(),
+            (
+                Artwork {
+                    requested: Some(url.to_owned()),
+                    texture: Some(texture.clone()),
+                    ..Artwork::default()
+                },
+                0,
+            ),
+        );
+        texture
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
         for (artwork, _) in self.entries.values_mut() {
             artwork.poll(ctx);
@@ -2202,6 +2523,46 @@ pub fn color_swatch(ui: &mut Ui, label: &str, seed: u32, selected: bool) -> bool
         ));
     }
     response.on_hover_text(label).clicked()
+}
+
+pub fn upstream_library_cover(ctx: &egui::Context, name: &str) -> Option<egui::TextureHandle> {
+    let bytes: &[u8] = match name {
+        "Liked" => include_bytes!("../assets/upstream-library/liked.webp"),
+        "Downloaded" => include_bytes!("../assets/upstream-library/downloaded.webp"),
+        "Cached" => include_bytes!("../assets/upstream-library/cached.webp"),
+        _ => return None,
+    };
+    let key = egui::Id::new(("upstream-library-cover", name));
+    if let Some(texture) = ctx.data(|data| data.get_temp(key)) {
+        return Some(texture);
+    }
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let texture = ctx.load_texture(
+        name,
+        egui::ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        ),
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|data| data.insert_temp(key, texture.clone()));
+    Some(texture)
+}
+
+pub fn expressive_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
+    let p = theme::palette(ui.ctx());
+    let response = ui.add(
+        egui::Button::new(RichText::new(label).size(14.0).color(if selected {
+            p.on_selected
+        } else {
+            p.text
+        }))
+        .fill(if selected { p.selected } else { p.container })
+        .stroke(Stroke::NONE)
+        .corner_radius(18)
+        .min_size(egui::vec2(42.0, 34.0)),
+    );
+    response.clicked()
 }
 
 pub fn settings_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {

@@ -143,7 +143,7 @@ impl Palette {
             }
         };
         Self {
-            background: surface(0x000000, Roles::background()),
+            background: surface(0x000000, Roles::surface()),
             low: surface(0x0A0A0A, Roles::surface_container_low()),
             container: surface(0x121212, Roles::surface_container()),
             high: surface(0x1E1E1E, Roles::surface_container_high()),
@@ -173,7 +173,7 @@ impl Palette {
                 egui::Visuals::light()
             };
         }
-        style.visuals.panel_fill = self.background;
+        style.visuals.panel_fill = self.container;
         style.visuals.window_fill = self.container;
         style.visuals.extreme_bg_color = self.low;
         style.visuals.override_text_color = Some(self.text);

@@ -41,7 +41,7 @@ impl Default for Options {
             mode: Mode::System,
             font: None,
             stage: false,
-            hero: true,
+            hero: false,
             compact_transport: false,
             matugen: false,
             history: true,

@@ -1,0 +1,4 @@
+Library cover assets from Metrolist Project, GPL-3.0-only.
+Source: MetrolistGroup/Metrolist commit 8cc50021885581543d0f220e49ceb2114f9666cf
+shared/src/commonMain/composeResources/drawable/library_cover_{liked,downloaded,cached}.webp
+See repository LICENSE and upstream contributor history.

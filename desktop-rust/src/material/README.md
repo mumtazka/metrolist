@@ -18,3 +18,10 @@ the row-major grayscale alpha was zlib-compressed then base64 encoded.
 Egui tints the single atlas locally. The Kotlin AutoMirrored versions use their
 original LTR paths in this desktop UI. Rust-exclusive glyphs retain their
 existing renderer.
+
+The current atlas uses the Material Symbols paths from upstream Metrolist
+commit `8cc50021885581543d0f220e49ceb2114f9666cf`, shared Kotlin icon definitions
+(`MetrolistIconsFilled.kt`, `MetrolistIconsOutlined.kt`, `MetrolistIconsRounded.kt`,
+and `MetrolistIcons.kt`). `upstream-symbols.json` preserves the source names,
+complete paths, and their original viewBoxes; only icons absent upstream keep
+the original Compose paths. Regenerate using `tools/regenerate-symbols.py`.

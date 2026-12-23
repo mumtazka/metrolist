@@ -11,8 +11,9 @@ pub struct Browser {
 
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Tab {
-    Tracks,
     #[default]
+    All,
+    Tracks,
     Playlists,
     Artists,
     Albums,
@@ -585,7 +586,6 @@ mod sidebar_tests {
 }
 
 const RAIL_BUTTON_SIZE: f32 = 42.0;
-const RAIL_ITEM_GAP: f32 = 5.0;
 
 fn rail_button(ui: &mut Ui, icon: SidebarGlyph<'_>, label: &str, selected: bool) -> egui::Response {
     let (rect, response) =
@@ -618,104 +618,129 @@ impl Desktop {
         let ctx = ui.ctx().clone();
         let viewport_height = ui.available_height();
         let width = ui.available_width();
-        let collection_selected = matches!(
+        let library_selected = matches!(
             self.page,
-            Page::Library | Page::LocalPlaylist(_) | Page::Local | Page::Playlist { .. }
+            Page::Library
+                | Page::LocalPlaylist(_)
+                | Page::Local
+                | Page::Playlist { .. }
+                | Page::Liked
+                | Page::Downloads
+                | Page::Cached
         );
-
         egui::ScrollArea::vertical()
-            .id_salt("destinations")
+            .id_salt("original-destinations")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_min_width(width);
-                ui.spacing_mut().item_spacing.y = RAIL_ITEM_GAP;
+                ui.spacing_mut().item_spacing.y = 3.0;
                 ui.vertical_centered(|ui| {
-                    let start_y = ui.next_widget_position().y;
-                    // The shell already insets the panel by 8px on each side.
-                    ui.add_space(1.0);
+                    let start = ui.next_widget_position().y;
                     if rail_button(
                         ui,
-                        SidebarGlyph::Material("LibraryMusic"),
-                        "Expand library",
-                        collection_selected,
+                        SidebarGlyph::Material("Menu"),
+                        "Expand library sidebar",
+                        false,
                     )
                     .clicked()
                     {
                         self.preferences.collapsed_library = false;
                     }
-                    if rail_button(
-                        ui,
-                        SidebarGlyph::Material("Home"),
-                        "Home",
-                        self.page == Page::Home,
-                    )
-                    .clicked()
-                    {
-                        self.navigate(&ctx, Page::Home);
-                    }
-                    if rail_button(
-                        ui,
-                        SidebarGlyph::Material("Search"),
-                        "Search",
-                        matches!(self.page, Page::Search(_)),
-                    )
-                    .clicked()
-                    {
-                        self.sidebar_search(&ctx);
-                    }
-
-                    let (divider, _) =
-                        ui.allocate_exact_size(egui::vec2(34.0, 9.0), egui::Sense::hover());
-                    ui.painter().hline(
-                        divider.x_range(),
-                        divider.center().y,
-                        egui::Stroke::new(
-                            1.0_f32,
-                            theme::palette(&ctx).outline_variant.gamma_multiply(0.4),
-                        ),
-                    );
-
-                    for (icon, label, page) in [
+                    ui.add_space(17.0);
+                    for (name, normal, active, page, selected) in [
                         (
-                            SidebarGlyph::Material("Favorite"),
-                            "Liked Songs",
-                            Page::Liked,
+                            "Home",
+                            "HomeOutlined",
+                            "Home",
+                            Page::Home,
+                            self.page == Page::Home,
                         ),
                         (
-                            SidebarGlyph::Material("Download"),
-                            "Downloads",
-                            Page::Downloads,
+                            "Library",
+                            "LibraryMusicOutlined",
+                            "LibraryMusic",
+                            Page::Library,
+                            library_selected,
                         ),
                         (
-                            SidebarGlyph::Material("CloudDownload"),
-                            "Cached",
-                            Page::Cached,
+                            "History",
+                            "HistoryOutlined",
+                            "History",
+                            Page::History,
+                            self.page == Page::History,
+                        ),
+                        (
+                            "Statistics",
+                            "StatisticsOutlined",
+                            "Statistics",
+                            Page::Statistics,
+                            self.page == Page::Statistics,
+                        ),
+                        (
+                            "Together",
+                            "TogetherOutlined",
+                            "Together",
+                            Page::Together,
+                            self.page == Page::Together,
                         ),
                     ] {
-                        if rail_button(ui, icon, label, self.page == page).clicked() {
+                        let p = theme::palette(&ctx);
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(width.min(92.0), 64.0),
+                            egui::Sense::click(),
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::Button,
+                                true,
+                                selected,
+                                name,
+                            )
+                        });
+                        let t = studio::motion(&ctx, response.id.with("indicator"), selected, 0.20);
+                        let hover = studio::motion(
+                            &ctx,
+                            response.id.with("hover"),
+                            response.hovered() || response.has_focus(),
+                            0.16,
+                        );
+                        let indicator = egui::Rect::from_center_size(
+                            rect.center_top() + egui::vec2(0.0, 22.0),
+                            egui::vec2(56.0, 32.0),
+                        );
+                        ui.painter()
+                            .rect_filled(indicator, 16, p.selected.gamma_multiply(t));
+                        ui.painter().rect_filled(
+                            indicator,
+                            16,
+                            p.highest.gamma_multiply(hover * 0.35 * (1.0 - t)),
+                        );
+                        studio::material_icon(
+                            ui.painter(),
+                            indicator.center(),
+                            if selected { active } else { normal },
+                            24.0,
+                            p.muted.lerp_to_gamma(p.on_selected, t),
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.center().x, rect.bottom() - 10.0),
+                            egui::Align2::CENTER_CENTER,
+                            name,
+                            egui::FontId::proportional(12.0),
+                            if selected { p.text } else { p.muted },
+                        );
+                        if response
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             self.navigate(&ctx, page);
                         }
                     }
-
-                    // Keep the action group bottom-aligned on tall windows; short
-                    // windows scroll as one rail so no destination is clipped away.
-                    let consumed = ui.next_widget_position().y - start_y;
-                    let footer = 3.0 * RAIL_BUTTON_SIZE + 2.0 * RAIL_ITEM_GAP + 1.0;
-                    ui.add_space((viewport_height - consumed - footer).max(0.0));
-
+                    let consumed = ui.next_widget_position().y - start;
+                    ui.add_space((viewport_height - consumed - 94.0).max(0.0));
                     if rail_button(
                         ui,
-                        SidebarGlyph::Material("Headphones"),
-                        "Listen Together",
-                        self.page == Page::Together,
-                    )
-                    .clicked()
-                    {
-                        self.navigate(&ctx, Page::Together);
-                    }
-                    if rail_button(
-                        ui,
-                        SidebarGlyph::Material("Settings"),
+                        SidebarGlyph::Material("SettingsOutlined"),
                         "Settings",
                         self.page == Page::Settings,
                     )
@@ -723,14 +748,11 @@ impl Desktop {
                     {
                         self.navigate(&ctx, Page::Settings);
                     }
-
-                    // Keep Rust-only destinations reachable without adding a
-                    // labeled row to the compact Kotlin-style rail.
                     let more = rail_button(
                         ui,
                         SidebarGlyph::Material("MoreHoriz"),
                         "More destinations",
-                        self.queue_open || matches!(self.page, Page::History | Page::Statistics),
+                        self.queue_open,
                     );
                     self.sidebar_more(ui, &more);
                 });
@@ -1185,8 +1207,12 @@ impl Desktop {
                 ("Artists", Tab::Artists),
                 ("Albums", Tab::Albums),
             ] {
-                if studio::settings_chip(ui, label, self.collection.tab == tab) {
-                    self.collection.tab = tab;
+                if studio::expressive_chip(ui, label, self.collection.tab == tab) {
+                    self.collection.tab = if self.collection.tab == tab {
+                        Tab::All
+                    } else {
+                        tab
+                    };
                     self.collection.filter.clear();
                     self.collection.selected = None;
                 }
@@ -1219,7 +1245,9 @@ impl Desktop {
             ) {
                 browser.alphabetical = !browser.alphabetical;
             }
-            if browser.tab == Tab::Playlists && studio::settings_chip(ui, "+ New playlist", false) {
+            if matches!(browser.tab, Tab::All | Tab::Playlists)
+                && studio::expressive_chip(ui, "+ New playlist", false)
+            {
                 self.playlist_editor = Some(PlaylistEditor {
                     request_focus: true,
                     ..Default::default()
@@ -1229,7 +1257,7 @@ impl Desktop {
         ui.add_space(12.);
         let query = browser.filter.trim().to_lowercase();
         let matches = |value: &str| query.is_empty() || value.to_lowercase().contains(&query);
-        if browser.tab != Tab::Playlists {
+        if !matches!(browser.tab, Tab::Playlists | Tab::All) {
             let mut seen = std::collections::HashSet::new();
             let mut tracks: Vec<_> = self
                 .preferences
@@ -1304,14 +1332,22 @@ impl Desktop {
             .show(ui, |ui| {
                 let mut any = false;
                 for (glyph, label, subtitle, page) in [
-                    ("♥", "Liked Songs", "Your favorites", Page::Liked),
-                    ("↓", "Downloads", "Offline", Page::Downloads),
+                    ("♥", "Liked", "Favorite songs", Page::Liked),
+                    ("↓", "Downloaded", "Offline songs", Page::Downloads),
                     ("♫", "Local music", "On this device", Page::Local),
-                    ("↻", "Cached", "Audio cache", Page::Cached),
+                    ("↻", "Cached", "Cached songs", Page::Cached),
                 ] {
                     if matches(label) {
                         any = true;
-                        if studio::playlist_row(ui, glyph, label, subtitle, false) {
+                        let texture = studio::upstream_library_cover(&ctx, label);
+                        if studio::playlist_row_with_cover(
+                            ui,
+                            glyph,
+                            label,
+                            subtitle,
+                            false,
+                            texture.as_ref(),
+                        ) {
                             selected = Some(page);
                         }
                     }
@@ -1352,8 +1388,42 @@ impl Desktop {
                         }
                     }
                 }
+                if browser.tab == Tab::All {
+                    let mut artists = std::collections::BTreeMap::new();
+                    for track in self
+                        .preferences
+                        .liked
+                        .iter()
+                        .chain(
+                            self.preferences
+                                .local_playlists
+                                .iter()
+                                .flat_map(|playlist| &playlist.tracks),
+                        )
+                        .chain(
+                            self.preferences
+                                .downloads
+                                .iter()
+                                .map(|download| &download.track),
+                        )
+                    {
+                        if let Some(key) = group(track, Tab::Artists) {
+                            if matches(&key.0) {
+                                artists.entry(key).or_insert(0usize);
+                            }
+                        }
+                    }
+                    for (key, _) in artists {
+                        any = true;
+                        if studio::playlist_row(ui, "♫", &key.0, "Artist", false) {
+                            browser.tab = Tab::Artists;
+                            browser.selected = Some(key);
+                            browser.filter.clear();
+                        }
+                    }
+                }
                 if !any {
-                    ui.label("No matching playlists");
+                    ui.label("No matching items");
                 }
             });
         if let Some(page) = selected {

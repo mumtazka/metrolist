@@ -34,9 +34,81 @@ pub fn client() -> ureq::Agent {
         .build()
 }
 
-pub fn home(agent: &ureq::Agent) -> Result<(Vec<Track>, Vec<Section>), String> {
-    load(agent, "browse", json!({"browseId":"FEmusic_home"}))
-        .map(|body| (tracks(&body), sections(&body)))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HomeChip {
+    pub label: String,
+    pub browse_id: String,
+    pub params: String,
+}
+fn home_chips(body: &Value) -> Vec<HomeChip> {
+    fn collect(value: &Value, output: &mut Vec<HomeChip>) {
+        if output.len() >= 24 {
+            return;
+        }
+        if let Some(chip) = value.get("chipCloudChipRenderer") {
+            let endpoint = chip
+                .pointer("/navigationEndpoint/browseEndpoint")
+                .or_else(|| chip.pointer("/onTap/browseEndpoint"));
+            let label = chip
+                .pointer("/text/runs/0/text")
+                .or_else(|| chip.pointer("/text/simpleText"))
+                .and_then(Value::as_str);
+            if let (Some(endpoint), Some(label)) = (endpoint, label) {
+                if let (Some(id), Some(params)) =
+                    (endpoint["browseId"].as_str(), endpoint["params"].as_str())
+                {
+                    if valid_browse_id(id)
+                        && !label.is_empty()
+                        && label.len() <= 100
+                        && !params.is_empty()
+                        && params.len() <= 4096
+                        && !output.iter().any(|existing| existing.label == label)
+                    {
+                        output.push(HomeChip {
+                            label: label.into(),
+                            browse_id: id.into(),
+                            params: params.into(),
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        match value {
+            Value::Array(values) => values.iter().for_each(|value| collect(value, output)),
+            Value::Object(values) => values.values().for_each(|value| collect(value, output)),
+            _ => {}
+        }
+    }
+    let mut output = Vec::new();
+    collect(body, &mut output);
+    output
+}
+
+pub fn home(
+    agent: &ureq::Agent,
+    chip: Option<&HomeChip>,
+) -> Result<(Vec<Track>, Vec<Section>, Vec<HomeChip>), String> {
+    let query = match chip {
+        Some(chip) => json!({"browseId":chip.browse_id,"params":chip.params}),
+        None => json!({"browseId":"FEmusic_home"}),
+    };
+    load(agent, "browse", query).map(|body| (tracks(&body), sections(&body), home_chips(&body)))
+}
+
+#[test]
+fn home_chips_use_real_browse_endpoints_and_deduplicate() {
+    let chip = json!({"chipCloudChipRenderer":{"text":{"runs":[{"text":"Focus"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"FEmusic_home","params":"abc"}}}});
+    let invalid = json!({"chipCloudChipRenderer":{"text":{"simpleText":"Bad"},"navigationEndpoint":{"browseEndpoint":{"browseId":"../x","params":"abc"}}}});
+    let result = home_chips(&json!([chip.clone(), chip, invalid]));
+    assert_eq!(
+        result,
+        vec![HomeChip {
+            label: "Focus".into(),
+            browse_id: "FEmusic_home".into(),
+            params: "abc".into()
+        }]
+    );
 }
 
 pub fn search(agent: &ureq::Agent, query: &str) -> Result<Vec<Section>, String> {

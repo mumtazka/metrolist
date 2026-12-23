@@ -219,19 +219,10 @@ fn filter_chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let fill = if selected {
         p.selected.lerp_to_gamma(p.on_selected, state_layer)
     } else {
-        p.text.gamma_multiply(state_layer)
+        p.container.lerp_to_gamma(p.text, state_layer)
     };
-    ui.painter().rect(
-        rect,
-        12,
-        fill,
-        if selected {
-            Stroke::NONE
-        } else {
-            Stroke::new(1.0_f32, p.outline)
-        },
-        StrokeKind::Inside,
-    );
+    ui.painter()
+        .rect(rect, 16, fill, Stroke::NONE, StrokeKind::Inside);
     if selected {
         studio::material_icon(
             ui.painter(),

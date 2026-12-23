@@ -8,45 +8,66 @@ use std::io::Read;
 
 const TILE: usize = 48;
 const COLS: usize = 8;
-const ROWS: usize = 5;
+const ROWS: usize = 8;
 const WIDTH: usize = COLS * TILE;
 const HEIGHT: usize = ROWS * TILE;
 const GLYPHS: &[&str] = &[
+    "AccountCircle",
     "Add",
     "Album",
     "ArrowBack",
     "ArrowForward",
+    "ArrowLeft",
+    "ArrowRight",
     "Cached",
     "Check",
     "Close",
     "CloudDownload",
+    "Delete",
     "Download",
     "DownloadDone",
     "DragHandle",
+    "Edit",
     "Favorite",
     "FavoriteBorder",
+    "Fullscreen",
+    "GridView",
     "Headphones",
+    "History",
+    "HistoryOutlined",
     "Home",
+    "HomeOutlined",
     "Info",
     "LibraryMusic",
+    "LibraryMusicOutlined",
+    "List",
     "Login",
+    "Lyrics",
     "Menu",
     "Mic",
     "MoreHoriz",
+    "MoreVert",
     "MusicNote",
     "Pause",
     "Person",
     "PlayArrow",
     "PlaylistAdd",
     "QueueMusic",
+    "Refresh",
     "Repeat",
     "RepeatOne",
     "Search",
     "SearchOff",
     "Settings",
+    "SettingsOutlined",
+    "Share",
     "Shuffle",
     "SkipNext",
     "SkipPrevious",
+    "Statistics",
+    "StatisticsOutlined",
+    "Together",
+    "TogetherOutlined",
     "VolumeDown",
     "VolumeMute",
     "VolumeUp",
@@ -58,7 +79,9 @@ fn decode_atlas() -> Option<Vec<u8>> {
         .copied()
         .filter(|byte| !byte.is_ascii_whitespace())
         .collect();
-    let packed = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    let packed = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
     let mut pixels = Vec::with_capacity(WIDTH * HEIGHT);
     flate2::read::ZlibDecoder::new(packed.as_slice())
         .take((WIDTH * HEIGHT + 1) as u64)
@@ -68,13 +91,16 @@ fn decode_atlas() -> Option<Vec<u8>> {
 }
 
 fn texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let key = egui::Id::new("compose-material-icons-1.7.3");
+    let key = egui::Id::new("metrolist-upstream-symbols-8cc5002");
     if let Some(texture) = ctx.data(|data| data.get_temp(key)) {
         return Some(texture);
     }
-    let pixels = decode_atlas()?.into_iter().map(Color32::from_white_alpha).collect();
+    let pixels = decode_atlas()?
+        .into_iter()
+        .map(Color32::from_white_alpha)
+        .collect();
     let texture = ctx.load_texture(
-        "Compose Material Rounded",
+        "Metrolist Material Symbols",
         egui::ColorImage::new([WIDTH, HEIGHT], pixels),
         egui::TextureOptions::LINEAR,
     );
