@@ -348,6 +348,30 @@ pub struct Word {
     pub text: String,
 }
 
+#[cfg(debug_assertions)]
+pub fn qa_lyrics() -> Lyrics {
+    Lyrics::Synced(
+        [
+            "A quiet morning in the city",
+            "Light moves across the window",
+            "Every moment finds a rhythm",
+            "We follow the sound together",
+            "The chorus is almost here",
+            "A synthetic lyric for UI testing",
+            "Keep the music moving",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, text)| Line {
+            time: i as f64 * 5.0,
+            end: Some((i + 1) as f64 * 5.0),
+            text: (*text).into(),
+            words: Vec::new(),
+        })
+        .collect(),
+    )
+}
+
 pub fn active_line(lines: &[Line], position: f64) -> Option<usize> {
     lines
         .partition_point(|line| line.time <= position)
@@ -548,6 +572,7 @@ pub fn view(
     theme: Color32,
     timing: (f64, f64, f32),
     options: &crate::desktop_options::Options,
+    drawer: bool,
 ) -> ViewAction {
     let (position, offset, chrome) = timing;
     let theme = if options.neutral {
@@ -556,6 +581,13 @@ pub fn view(
         theme
     };
     let mut action = ViewAction::default();
+    let palette = crate::theme::palette(ui.ctx());
+    let ink = if drawer { palette.text } else { Color32::WHITE };
+    let subdued = if drawer {
+        palette.muted
+    } else {
+        Color32::from_gray(160)
+    };
     let rect = ui.max_rect();
     let top = Color32::from_rgb(
         (10.0 + theme.r() as f32 * 0.22).min(51.0) as u8,
@@ -580,16 +612,29 @@ pub fn view(
     background
         .indices
         .extend([0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5]);
-    ui.painter().add(background);
+    if !drawer {
+        ui.painter().add(background);
+    }
 
     let has_sync = matches!(result, Some(Ok(Lyrics::Synced(_))));
-    let content = rect.shrink2(egui::vec2(56.0_f32.min(rect.width() * 0.12), 0.0));
+    let content = rect.shrink2(egui::vec2(
+        if drawer {
+            14.0
+        } else {
+            56.0_f32.min(rect.width() * 0.12)
+        },
+        0.0,
+    ));
     let resync_id = ui.id().with(("resync-lyrics-scroll", song, artist));
     let resynced = ui
         .data_mut(|data| data.remove_temp::<bool>(resync_id))
         .unwrap_or(false);
     let animated = options.animations;
-    let top_padding = egui::lerp(40.0..=80.0, chrome);
+    let top_padding = if drawer {
+        80.0
+    } else {
+        egui::lerp(40.0..=80.0, chrome)
+    };
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(content),
         |ui| match result {
@@ -625,7 +670,11 @@ pub fn view(
                             } else {
                                 &line.text
                             };
-                            let size = options.text_size as f32 + if current { 2.0 } else { 0.0 };
+                            let size = if drawer {
+                                (options.text_size as f32).clamp(18.0, 30.0)
+                            } else {
+                                options.text_size as f32
+                            } + if current { 2.0 } else { 0.0 };
                             let mut job = egui::text::LayoutJob::default();
                             let mut append = |text, color| {
                                 job.append(
@@ -645,16 +694,16 @@ pub fn view(
                                     append(
                                         &word.text,
                                         if active == Some(i) {
-                                            Color32::WHITE
+                                            ink
                                         } else if word.start <= time {
                                             theme
                                         } else {
-                                            Color32::from_gray(165)
+                                            subdued
                                         },
                                     );
                                 }
                             } else {
-                                append(text, Color32::WHITE);
+                                append(text, ink);
                             }
                             job.halign = options.alignment;
                             job.wrap.max_width = ui.available_width().max(1.0);
@@ -729,7 +778,16 @@ pub fn view(
                     ui.set_width(content.width());
                     ui.add_space(top_padding);
                     for line in text.lines() {
-                        text_row(ui, line, options, Color32::from_gray(204));
+                        text_row(
+                            ui,
+                            line,
+                            options,
+                            if drawer {
+                                palette.text
+                            } else {
+                                Color32::from_gray(204)
+                            },
+                        );
                     }
                     attribution(ui);
                 });
@@ -798,7 +856,7 @@ pub fn view(
             }
         },
     );
-    if chrome > 0.0 {
+    if chrome > 0.0 && !drawer {
         let edge = 60.0_f32.min(rect.height());
         let mut fade = egui::Mesh::default();
         let tint = top.gamma_multiply(0.85 * chrome);
@@ -816,7 +874,68 @@ pub fn view(
         ui.painter().add(fade);
     }
     let header = rect.shrink2(egui::vec2(24.0, 24.0));
-    if chrome > 0.0 {
+    if drawer {
+        let card = egui::Rect::from_min_size(
+            rect.min + egui::vec2(12.0, 12.0),
+            egui::vec2((rect.width() - 24.0).max(1.0), 52.0),
+        );
+        ui.painter().rect_filled(card, 16, palette.high);
+        ui.painter().text(
+            card.left_center() + egui::vec2(14.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            "Lyrics",
+            egui::FontId::new(17.0, studio::bold_family()),
+            palette.text,
+        );
+        for (distance, glyph, label, is_close, enabled) in [
+            (23.0, "Close", "Close lyrics", true, true),
+            (
+                65.0,
+                "Refresh",
+                "Sync or retry lyrics",
+                false,
+                has_sync || matches!(result, Some(Err(_))),
+            ),
+        ] {
+            let hit = egui::Rect::from_center_size(
+                card.right_center() - egui::vec2(distance, 0.0),
+                egui::Vec2::splat(36.0),
+            );
+            let response = ui.interact(
+                hit,
+                ui.id().with(label),
+                if enabled {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label)
+            });
+            let hover = studio::motion(ui.ctx(), response.id, response.hovered() && enabled, 0.16);
+            ui.painter()
+                .circle_filled(hit.center(), 18.0, palette.highest.gamma_multiply(hover));
+            studio::material_icon(
+                ui.painter(),
+                hit.center(),
+                glyph,
+                22.0,
+                if enabled {
+                    palette.muted
+                } else {
+                    palette.muted.gamma_multiply(0.35)
+                },
+            );
+            if response.on_hover_text(label).clicked() && enabled {
+                if is_close {
+                    action.close = true;
+                } else {
+                    action.resync = true;
+                }
+            }
+        }
+    } else if chrome > 0.0 {
         let header = header.translate(egui::vec2(0.0, (chrome - 1.0) * 32.0));
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(header));
         ui.set_opacity(chrome);

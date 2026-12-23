@@ -303,6 +303,7 @@ struct Desktop {
     shortcuts_open: bool,
     sleep_deadline: Option<Instant>,
     settings_query: String,
+    settings_category: usize,
     collection: collection::Browser,
     #[cfg(target_os = "linux")]
     pin: hyprland::Pin,
@@ -459,6 +460,7 @@ impl Desktop {
             shortcuts_open: false,
             sleep_deadline: None,
             settings_query: String::new(),
+            settings_category: 0,
             collection: Default::default(),
             #[cfg(target_os = "linux")]
             pin: Default::default(),
@@ -585,6 +587,15 @@ impl Desktop {
         }];
         self.current = Some(tracks[0].title.clone());
         self.current_track = Some(tracks[0].clone());
+        self.queue = tracks[1..9]
+            .iter()
+            .cloned()
+            .map(|track| QueuedTrack {
+                track,
+                explicit: true,
+            })
+            .collect();
+        self.lyrics = Some(Ok(lyrics::qa_lyrics()));
         self.home_chips = [
             "Energize",
             "Relax",
@@ -768,6 +779,10 @@ impl Desktop {
     }
 
     fn load_lyrics(&mut self, ctx: &egui::Context) {
+        #[cfg(debug_assertions)]
+        if std::env::var_os("METROLIST_UI_QA").is_some() {
+            return;
+        }
         if self.lyrics_pending.is_some() {
             return;
         }
@@ -3193,7 +3208,22 @@ impl Desktop {
         }
     }
 
-    fn lyrics_page(&mut self, ui: &mut egui::Ui, chrome: f32) {
+    fn toggle_queue_panel(&mut self, ctx: &egui::Context) {
+        self.queue_open = !self.queue_open;
+        if self.queue_open && ctx.screen_rect().width() < 1500.0 {
+            self.lyrics_activity = None;
+        }
+    }
+
+    fn toggle_lyrics_panel(&mut self, ctx: &egui::Context) {
+        self.lyrics_activity = self.lyrics_activity.is_none().then(Instant::now);
+        if self.lyrics_activity.is_some() && ctx.screen_rect().width() < 1500.0 {
+            self.queue_open = false;
+            self.preferences.show_now_playing = false;
+        }
+    }
+
+    fn lyrics_page(&mut self, ui: &mut egui::Ui, chrome: f32, drawer: bool) {
         let position = self
             .player
             .as_ref()
@@ -3218,6 +3248,7 @@ impl Desktop {
             self.theme.accent(),
             (position, offset, chrome),
             &self.preferences.desktop,
+            drawer,
         );
         if action.close {
             self.lyrics_activity = None;
@@ -3999,23 +4030,20 @@ impl Desktop {
     fn right_player_panel(&mut self, ctx: &egui::Context, progress: f32) {
         let p = theme::palette(ctx);
         let viewport_width = ctx.screen_rect().width();
-        let width: f32 = if viewport_width < 1100.0 {
-            244.0
-        } else {
-            280.0
-        };
-        let width = width.min(viewport_width * 0.4);
+        let width = (viewport_width * 0.25)
+            .clamp(280.0, 400.0)
+            .min(viewport_width * 0.53);
         egui::SidePanel::right("right-player-panel")
             .exact_width(width * progress)
             .resizable(false)
-            .frame(egui::Frame::new().fill(p.container))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.background)
+                    .corner_radius(16)
+                    .outer_margin(egui::Margin::symmetric(4, 4)),
+            )
             .show(ctx, |panel| {
                 let edge = panel.max_rect();
-                panel.painter().vline(
-                    edge.left(),
-                    edge.y_range(),
-                    egui::Stroke::new(1.0_f32, p.outline_variant.gamma_multiply(0.3)),
-                );
                 let ui = &mut studio::motion_panel(
                     panel,
                     egui::vec2(width, edge.height()),
@@ -4029,14 +4057,24 @@ impl Desktop {
                 let mode = studio::motion(ctx, ui.id().with("right-player-tab"), queue, 0.17);
                 let (header, _) =
                     ui.allocate_exact_size(egui::vec2(width, 48.0), egui::Sense::hover());
-                let tab_width = (header.width() - 35.0) * 0.5;
+                let tab_width = (header.width() - 47.0) * 0.5;
+                let group = egui::Rect::from_min_size(
+                    header.min + egui::vec2(9.0, 6.0),
+                    egui::vec2(tab_width * 2.0, 36.0),
+                );
+                ui.painter().rect_filled(group, 18, p.container);
+                let indicator = egui::Rect::from_center_size(
+                    egui::pos2(group.left() + tab_width * (0.5 + mode), group.center().y),
+                    egui::vec2(tab_width - 4.0, 32.0),
+                );
+                ui.painter().rect_filled(indicator, 16, p.selected);
                 let muted = p.muted.gamma_multiply(0.38);
                 for (index, label, enabled) in
                     [(0, "Now playing", can_show_info), (1, "Queue", true)]
                 {
                     let tab = egui::Rect::from_min_size(
-                        header.min + egui::vec2(tab_width * index as f32, 0.0),
-                        egui::vec2(tab_width, header.height()),
+                        group.min + egui::vec2(tab_width * index as f32, 0.0),
+                        egui::vec2(tab_width, group.height()),
                     );
                     let active = queue == (index == 1);
                     let response = ui.interact(
@@ -4058,15 +4096,24 @@ impl Desktop {
                         0.15,
                     );
                     if enabled && hover > 0.0 {
-                        ui.painter()
-                            .rect_filled(tab, 0, p.high.gamma_multiply(0.45 * hover));
+                        ui.painter().rect_filled(
+                            tab.shrink(2.0),
+                            16,
+                            p.high.gamma_multiply(0.25 * hover),
+                        );
                     }
                     ui.painter().text(
                         tab.center(),
                         egui::Align2::CENTER_CENTER,
                         label,
                         egui::FontId::proportional(14.0),
-                        if enabled { p.primary } else { muted },
+                        if !enabled {
+                            muted
+                        } else if active {
+                            p.on_selected
+                        } else {
+                            p.muted
+                        },
                     );
                     if enabled && response.clicked() {
                         self.queue_open = index == 1;
@@ -4096,22 +4143,6 @@ impl Desktop {
                     self.preferences.show_now_playing = false;
                     self.queue_open = false;
                 }
-                let divider = header.bottom() - 0.5;
-                ui.painter().hline(
-                    header.left()..=header.right() - 35.0,
-                    divider,
-                    egui::Stroke::new(1.0_f32, p.outline_variant.gamma_multiply(0.35)),
-                );
-                let indicator_x = header.left() + tab_width * (0.5 + mode);
-                ui.painter().rect_filled(
-                    egui::Rect::from_center_size(
-                        egui::pos2(indicator_x, header.bottom() - 1.5),
-                        egui::vec2(tab_width, 3.0),
-                    ),
-                    0,
-                    p.primary,
-                );
-
                 let opacity = if queue { mode } else { 1.0 - mode };
                 ui.scope(|ui| {
                     ui.multiply_opacity(opacity);
@@ -4129,15 +4160,49 @@ impl Desktop {
         let current = self.current_track.clone();
         let current_count = usize::from(current.is_some());
         ui.add_space(12.0);
+        let count = self.queue.len() + current_count;
+        let millis: u64 = self
+            .queue
+            .iter()
+            .filter_map(|entry| entry.track.duration_ms)
+            .sum::<u64>()
+            .saturating_add(
+                current
+                    .as_ref()
+                    .and_then(|track| track.duration_ms)
+                    .unwrap_or(0),
+            );
         ui.horizontal(|ui| {
             ui.add_space(16.0);
-            ui.label(
-                RichText::new(format!("{} tracks", self.queue.len() + current_count))
-                    .size(14.0)
+            ui.vertical(|ui| {
+                studio::heading(ui, "Queue", 21.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{count} tracks · {}",
+                        format_time(millis as f64 / 1000.0)
+                    ))
+                    .size(12.0)
                     .color(p.muted),
-            );
+                );
+            });
         });
-        ui.add_space(20.0);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            if studio::expressive_chip(ui, "Shuffle", self.preferences.shuffle)
+                && !self.search_playback
+            {
+                self.preferences.shuffle = !self.preferences.shuffle;
+            }
+            if studio::expressive_chip(
+                ui,
+                self.preferences.repeat.label(),
+                self.preferences.repeat != Repeat::Off,
+            ) {
+                self.preferences.repeat = self.preferences.repeat.next();
+            }
+        });
+        ui.add_space(12.0);
         if self.queue.is_empty() && current.is_none() {
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
@@ -4420,7 +4485,7 @@ impl Desktop {
             ui.painter()
                 .rect_filled(row, 10, p.highest.gamma_multiply(tint));
         }
-        let art_size = if queue { 42.0 } else { 38.0 };
+        let art_size = if queue { 48.0 } else { 38.0 };
         let art_x = row.left() + if queue { 44.0 } else { 0.0 };
         let art = egui::Rect::from_min_size(
             egui::pos2(art_x, row.center().y - art_size * 0.5),
@@ -4428,7 +4493,7 @@ impl Desktop {
         );
         let url = track.cover_url();
         if let Some(texture) = self.thumbnails.thumbnail(ui, art, url.as_deref()) {
-            studio::rounded_artwork(ui, art, texture, 8);
+            studio::rounded_artwork(ui, art, texture, 6);
         } else {
             ui.painter().rect_filled(art, 8, p.high);
             studio::material_icon(
@@ -4839,7 +4904,7 @@ impl Desktop {
             self.queue_open,
             false,
         ) {
-            self.queue_open = !self.queue_open;
+            self.toggle_queue_panel(ui.ctx());
         }
         if studio::shared_transport_icon(
             &mut tools,
@@ -4854,7 +4919,7 @@ impl Desktop {
             self.lyrics_activity.is_some(),
             false,
         ) {
-            self.lyrics_activity = self.lyrics_activity.is_none().then(Instant::now);
+            self.toggle_lyrics_panel(ui.ctx());
         }
         // Keep the Rust-only actions' original responsiveness even though
         // the column now uses the Kotlin proportions.
@@ -5231,9 +5296,16 @@ impl eframe::App for Desktop {
             }
         }
 
+        let viewport_width = ctx.screen_rect().width();
+        if viewport_width < 1500.0 && self.lyrics_activity.is_some() {
+            self.queue_open = false;
+            self.preferences.show_now_playing = false;
+        }
         self.keyboard(ctx);
         self.media_shortcuts();
-        let immersive = if let Some(last_activity) = &mut self.lyrics_activity {
+        let lyrics_as_drawer = viewport_width >= 1050.0;
+        let immersive = if !lyrics_as_drawer && let Some(last_activity) = &mut self.lyrics_activity
+        {
             if ctx.input(|input| {
                 input.pointer.delta() != egui::Vec2::ZERO
                     || input.pointer.any_down()
@@ -5324,14 +5396,46 @@ impl eframe::App for Desktop {
         let right_player = studio::motion(
             ctx,
             egui::Id::new("right-player-panel-motion"),
-            self.queue_open
-                || (self.preferences.show_now_playing
-                    && ctx.screen_rect().width() >= 900.0
-                    && self.current.is_some()),
+            (self.lyrics_activity.is_none()
+                || lyrics_as_drawer && ctx.screen_rect().width() >= 1500.0)
+                && (self.queue_open
+                    || (self.preferences.show_now_playing
+                        && ctx.screen_rect().width() >= 900.0
+                        && self.current.is_some())),
             0.24,
         ) * chrome;
         if right_player > 0.0 {
             self.right_player_panel(ctx, right_player);
+        }
+
+        let lyrics_drawer = studio::motion(
+            ctx,
+            egui::Id::new("lyrics-drawer-motion"),
+            lyrics_as_drawer && self.lyrics_activity.is_some(),
+            0.28,
+        ) * chrome;
+        if lyrics_drawer > 0.0 && lyrics_as_drawer {
+            let width = (ctx.screen_rect().width() * 0.30).clamp(280.0, 460.0);
+            egui::SidePanel::right("lyrics-side-drawer")
+                .exact_width(width * lyrics_drawer)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.background)
+                        .corner_radius(16)
+                        .outer_margin(egui::Margin::symmetric(4, 4)),
+                )
+                .show(ctx, |panel| {
+                    let rect = panel.max_rect();
+                    let ui = &mut studio::motion_panel(
+                        panel,
+                        egui::vec2(width, rect.height()),
+                        egui::Align2::LEFT_TOP,
+                        egui::Vec2::ZERO,
+                        lyrics_drawer,
+                    );
+                    self.lyrics_page(ui, 1.0, true);
+                });
         }
 
         #[cfg(target_os = "linux")]
@@ -5377,14 +5481,14 @@ impl eframe::App for Desktop {
             self.playlist_dialog(ctx);
             return;
         }
-        let lyrics_open = self.lyrics_activity.is_some();
+        let lyrics_open = self.lyrics_activity.is_some() && !lyrics_as_drawer;
         let lyrics_fade = studio::motion(ctx, egui::Id::new("lyrics-page"), lyrics_open, 0.20);
         if lyrics_open {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
                     ui.set_opacity(lyrics_fade);
-                    self.lyrics_page(ui, chrome);
+                    self.lyrics_page(ui, chrome, false);
                 });
             self.playlist_dialog(ctx);
             return;
@@ -5700,32 +5804,155 @@ impl eframe::App for Desktop {
 
 impl Desktop {
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        // Compose's centered 900dp section includes two 32dp insets. The
-        // surrounding panel already provides 24dp, so reserve 8dp more.
+        const GROUPS: &[(&str, &str)] = &[
+            ("Account", "AccountCircle"),
+            ("Playback", "PlayArrow"),
+            ("Appearance", "SettingsOutlined"),
+            ("Lyrics", "Lyrics"),
+            ("Desktop widgets", "Fullscreen"),
+            ("Storage", "Download"),
+            ("Backup & restore", "Refresh"),
+            ("Listen Together", "Together"),
+        ];
         let panel = ui.available_rect_before_wrap();
-        let width = (panel.width() - 16.0).clamp(1.0, 836.0);
+        let width = panel.width().min(1240.0);
         let lane = egui::Rect::from_center_size(panel.center(), egui::vec2(width, panel.height()));
         ui.scope_builder(egui::UiBuilder::new().max_rect(lane), |ui| {
             ui.set_min_width(width);
             ui.set_max_width(width);
+            let p = theme::palette(ui.ctx());
             studio::heading(ui, "Settings", 28.0);
+            ui.add_space(12.0);
+            let field_width = width.min(540.0);
+            egui::Frame::new()
+                .fill(p.high)
+                .corner_radius(24)
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.set_max_width(field_width);
+                    ui.horizontal(|ui| {
+                        let (icon, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(24.0), egui::Sense::hover());
+                        studio::material_icon(ui.painter(), icon.center(), "Search", 22.0, p.muted);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.settings_query)
+                                .id(egui::Id::new("settings-search"))
+                                .frame(false)
+                                .desired_width((field_width - 80.0).max(80.0))
+                                .hint_text("Search settings"),
+                        );
+                        if !self.settings_query.is_empty()
+                            && studio::header_button(ui, "×", "Clear settings search", true, false)
+                        {
+                            self.settings_query.clear();
+                        }
+                    });
+                });
             ui.add_space(16.0);
-            self.settings_contents(ui);
+            if width >= 900.0 {
+                let rect = ui.available_rect_before_wrap();
+                let left = egui::Rect::from_min_size(rect.min, egui::vec2(224.0, rect.height()));
+                let right =
+                    egui::Rect::from_min_max(egui::pos2(left.right() + 18.0, rect.top()), rect.max);
+                let mut navigation = ui.new_child(egui::UiBuilder::new().max_rect(left));
+                egui::Frame::new()
+                    .fill(p.container)
+                    .corner_radius(28)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(&mut navigation, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings-category-nav")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for (index, (label, icon)) in GROUPS.iter().enumerate() {
+                                    let selected = self.settings_category == index
+                                        && self.settings_query.is_empty();
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 48.0),
+                                        egui::Sense::click(),
+                                    );
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::WidgetType::Button,
+                                            true,
+                                            selected,
+                                            *label,
+                                        )
+                                    });
+                                    let hover = studio::motion(
+                                        ui.ctx(),
+                                        response.id.with("hover"),
+                                        response.hovered() || response.has_focus(),
+                                        0.16,
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        24,
+                                        if selected {
+                                            p.selected
+                                        } else {
+                                            p.high.gamma_multiply(hover * 0.45)
+                                        },
+                                    );
+                                    let tint = if selected { p.on_selected } else { p.muted };
+                                    studio::material_icon(
+                                        ui.painter(),
+                                        rect.left_center() + egui::vec2(24.0, 0.0),
+                                        icon,
+                                        24.0,
+                                        tint,
+                                    );
+                                    ui.painter().text(
+                                        rect.left_center() + egui::vec2(48.0, 0.0),
+                                        egui::Align2::LEFT_CENTER,
+                                        *label,
+                                        egui::FontId::proportional(14.0),
+                                        if selected { p.on_selected } else { p.text },
+                                    );
+                                    if response.clicked() {
+                                        self.settings_category = index;
+                                        self.settings_query.clear();
+                                    }
+                                }
+                            });
+                    });
+                let mut detail = ui.new_child(egui::UiBuilder::new().max_rect(right));
+                self.settings_contents(&mut detail);
+            } else {
+                egui::ScrollArea::horizontal()
+                    .id_salt("settings-category-compact")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (index, (label, _)) in GROUPS.iter().enumerate() {
+                                if studio::expressive_chip(
+                                    ui,
+                                    label,
+                                    self.settings_category == index
+                                        && self.settings_query.is_empty(),
+                                ) {
+                                    self.settings_category = index;
+                                    self.settings_query.clear();
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(12.0);
+                self.settings_contents(ui);
+            }
         });
     }
 
     fn settings_contents(&mut self, ui: &mut egui::Ui) {
-        ui.add(
-            egui::TextEdit::singleline(&mut self.settings_query)
-                .id(egui::Id::new("settings-search"))
-                .hint_text("Search settings")
-                .desired_width(ui.available_width())
-                .margin(egui::Margin::symmetric(16, 10)),
-        );
-        ui.add_space(12.0);
         let query = self.settings_query.trim().to_lowercase();
-        let matches_section =
-            |keywords: &str| query.split_whitespace().all(|word| keywords.contains(word));
+        let category = self.settings_category;
+        let matches_section = |group: usize, keywords: &str| {
+            if query.is_empty() {
+                category == group
+            } else {
+                query.split_whitespace().all(|word| keywords.contains(word))
+            }
+        };
         const ACCOUNT: &str = "account google login sign in out youtube";
         const PLAYBACK: &str =
             "playback autoplay speed seek duration volume sleep timer keyboard shortcuts history";
@@ -5740,9 +5967,10 @@ impl Desktop {
         let mut scroll = egui::ScrollArea::vertical().id_salt("studio-settings");
         let changed = ui.data_mut(|data| {
             let key = egui::Id::new("last-settings-query");
-            let changed = data.get_temp::<String>(key).as_ref() != Some(&query);
+            let signature = format!("{category}:{query}");
+            let changed = data.get_temp::<String>(key).as_ref() != Some(&signature);
             if changed {
-                data.insert_temp(key, query.clone());
+                data.insert_temp(key, signature);
             }
             changed
         });
@@ -5750,44 +5978,46 @@ impl Desktop {
             scroll = scroll.vertical_scroll_offset(0.);
         }
         scroll.show(ui, |ui| {
-            if matches_section(ACCOUNT) {
+            if matches_section(0, ACCOUNT) {
                 found = true;
                 self.account_settings(ui);
             }
-            if matches_section(PLAYBACK) {
+            if matches_section(1, PLAYBACK) {
                 found = true;
                 self.playback_section(ui);
             }
-            if matches_section(WIDGETS) {
+            if matches_section(4, WIDGETS) {
                 found = true;
                 self.widget_settings(ui);
             }
-            if matches_section(DISPLAY) {
+            if matches_section(2, DISPLAY) {
                 found = true;
                 self.display_settings(ui);
             }
-            if matches_section(FONT) {
+            if matches_section(2, FONT) {
                 found = true;
                 self.font_settings(ui);
             }
-            if matches_section(APPEARANCE) {
+            if matches_section(2, APPEARANCE) {
                 found = true;
                 self.appearance_section(ui);
             }
-            if matches_section(LYRICS) {
+            if matches_section(3, LYRICS) {
                 found = true;
                 self.lyrics_section(ui);
             }
-            if matches_section("backup restore library automatic daily weekly monthly") {
+            if matches_section(6, "backup restore library automatic daily weekly monthly") {
                 found = true;
                 self.backup_settings(ui);
             }
-            if matches_section("listen together room server username host suggestions auto approve")
-            {
+            if matches_section(
+                7,
+                "listen together room server username host suggestions auto approve",
+            ) {
                 found = true;
                 self.room_settings(ui);
             }
-            if matches_section(STORAGE) {
+            if matches_section(5, STORAGE) {
                 found = true;
                 self.storage_settings(ui);
             }

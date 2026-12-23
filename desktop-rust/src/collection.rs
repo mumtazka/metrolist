@@ -788,7 +788,7 @@ impl Desktop {
                 }
             }
             if ui.selectable_label(self.queue_open, "Queue").clicked() {
-                self.queue_open = !self.queue_open;
+                self.toggle_queue_panel(&ctx);
                 ui.close();
             }
         });

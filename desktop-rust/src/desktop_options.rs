@@ -335,7 +335,7 @@ impl Desktop {
             ));
         }
         if key(Key::Q) {
-            self.queue_open = !self.queue_open;
+            self.toggle_queue_panel(ctx);
         }
         if key(Key::Slash) {
             self.lyrics_activity = None;
@@ -352,7 +352,7 @@ impl Desktop {
             self.preferences.desktop.subtitles = !self.preferences.desktop.subtitles;
         }
         if key(Key::L) {
-            self.lyrics_activity = self.lyrics_activity.is_none().then(Instant::now);
+            self.toggle_lyrics_panel(ctx);
         }
         if key(Key::R) {
             self.preferences.repeat = self.preferences.repeat.next();
@@ -627,10 +627,10 @@ impl Desktop {
             self.lyrics_activity.is_some(),
             false,
         ) {
-            self.lyrics_activity = self.lyrics_activity.is_none().then(Instant::now);
+            self.toggle_lyrics_panel(ui.ctx());
         }
         if studio::transport_icon(ui, "≡", "Queue", 32., true, self.queue_open, false) {
-            self.queue_open = !self.queue_open;
+            self.toggle_queue_panel(ui.ctx());
         }
         if studio::transport_icon(
             ui,
