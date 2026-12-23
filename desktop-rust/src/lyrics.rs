@@ -477,6 +477,68 @@ pub struct ViewAction {
     pub seek: Option<f64>,
 }
 
+#[derive(Clone, Copy)]
+struct LyricFade {
+    from: f32,
+    to: f32,
+    started: f64,
+}
+
+impl LyricFade {
+    fn at(self, now: f64) -> f32 {
+        let fraction = ((now - self.started) / 0.30).clamp(0.0, 1.0) as f32;
+        egui::lerp(
+            self.from..=self.to,
+            crate::theme::fast_out_slow_in(fraction),
+        )
+    }
+}
+
+fn lyric_fade(ui: &egui::Ui, id: egui::Id, target: f32, animate: bool) -> f32 {
+    let now = ui.input(|input| input.time);
+    let value = ui.data_mut(|data| {
+        let stationary = LyricFade {
+            from: target,
+            to: target,
+            started: now,
+        };
+        let previous = data.get_temp::<LyricFade>(id).unwrap_or(stationary);
+        let next = if !animate {
+            stationary
+        } else if previous.to != target {
+            LyricFade {
+                from: previous.at(now),
+                to: target,
+                started: now,
+            }
+        } else {
+            previous
+        };
+        data.insert_temp(id, next);
+        next
+    });
+    if (value.from - value.to).abs() > f32::EPSILON && now - value.started < 0.30 {
+        ui.ctx().request_repaint();
+    }
+    value.at(now)
+}
+
+// Critically damped MediumLow spring, normalized over the visible settling time.
+fn lyric_spring(fraction: f32) -> f32 {
+    if fraction >= 1.0 {
+        return 1.0;
+    }
+    let phase = fraction * 7.071_068;
+    1.0 - (1.0 + phase) * (-phase).exp()
+}
+
+fn lyric_follow_delta(row_top: f32, viewport: egui::Rect) -> f32 {
+    // Compose scrolls to the active row with a -180dp offset. On a small
+    // viewport, keep the line visible rather than always targeting 180px.
+    viewport.top() + 180.0_f32.min(viewport.height() * 0.65) - row_top
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn view(
     ui: &mut egui::Ui,
     result: Option<&Result<Lyrics, LookupError>>,
@@ -485,8 +547,14 @@ pub fn view(
     artist: &str,
     theme: Color32,
     timing: (f64, f64, f32),
+    options: &crate::desktop_options::Options,
 ) -> ViewAction {
     let (position, offset, chrome) = timing;
+    let theme = if options.neutral {
+        Color32::from_gray(220)
+    } else {
+        theme
+    };
     let mut action = ViewAction::default();
     let rect = ui.max_rect();
     let top = Color32::from_rgb(
@@ -515,29 +583,13 @@ pub fn view(
     ui.painter().add(background);
 
     let has_sync = matches!(result, Some(Ok(Lyrics::Synced(_))));
-    let header = rect.shrink2(egui::vec2(24.0, 16.0));
-    if chrome > 0.0 {
-        let header = header.translate(egui::vec2(0.0, (chrome - 1.0) * 32.0));
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(header));
-        ui.set_opacity(chrome);
-        ui.horizontal(|ui| {
-            if has_sync {
-                let label = if offset.abs() >= 0.05 {
-                    format!("Sync lyrics  {offset:+.1} s")
-                } else {
-                    "Sync lyrics".into()
-                };
-                action.resync = studio::dialog_button(ui, &label, true, false)
-                    .on_hover_text("Align the highlighted line with the current playback position")
-                    .clicked();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                action.close = mode_button(ui, "×", "Close lyrics");
-            });
-        });
-    }
-    let mut content = rect.shrink2(egui::vec2(56.0_f32.min(rect.width() * 0.12), 0.0));
-    content.min.y = (content.min.y + egui::lerp(40.0..=80.0, chrome)).min(content.max.y);
+    let content = rect.shrink2(egui::vec2(56.0_f32.min(rect.width() * 0.12), 0.0));
+    let resync_id = ui.id().with(("resync-lyrics-scroll", song, artist));
+    let resynced = ui
+        .data_mut(|data| data.remove_temp::<bool>(resync_id))
+        .unwrap_or(false);
+    let animated = options.animations;
+    let top_padding = egui::lerp(40.0..=80.0, chrome);
     ui.scope_builder(
         egui::UiBuilder::new().max_rect(content),
         |ui| match result {
@@ -546,25 +598,34 @@ pub fn view(
                 let index = active_line(lines, time);
                 let follow = ui.id().with(("follow-lyrics", song, artist));
                 let previous = ui.data_mut(|data| {
-                    let previous = data.get_temp::<Option<usize>>(follow).flatten();
-                    data.insert_temp(follow, index);
+                    let previous = data.get_temp::<(Option<usize>, bool)>(follow);
+                    data.insert_temp(follow, (index, options.auto_scroll));
                     previous
                 });
                 egui::ScrollArea::vertical()
                     .id_salt((song, artist))
+                    .animated(animated)
                     .show(ui, |ui| {
                         ui.set_width(content.width());
+                        ui.add_space(top_padding);
                         for (i, line) in lines.iter().enumerate() {
                             let current = index == Some(i);
-                            let alpha =
-                                ui.ctx()
-                                    .animate_bool_with_time(ui.id().with(i), current, 0.3);
+                            let emphasis = if animated {
+                                ui.ctx().animate_bool_with_time_and_easing(
+                                    ui.id().with(("lyric-scale", i)),
+                                    current,
+                                    0.5,
+                                    lyric_spring,
+                                )
+                            } else {
+                                f32::from(current)
+                            };
                             let text = if line.text.is_empty() {
                                 "♪"
                             } else {
                                 &line.text
                             };
-                            let size = 30.0 + 2.0 * alpha;
+                            let size = options.text_size as f32 + if current { 2.0 } else { 0.0 };
                             let mut job = egui::text::LayoutJob::default();
                             let mut append = |text, color| {
                                 job.append(
@@ -572,13 +633,13 @@ pub fn view(
                                     0.0,
                                     egui::TextFormat {
                                         font_id: egui::FontId::new(size, studio::bold_family()),
-                                        line_height: Some(40.0 + 2.0 * alpha),
+                                        line_height: Some(size * options.spacing as f32 / 100.0),
                                         color,
                                         ..Default::default()
                                     },
                                 );
                             };
-                            if current && !line.words.is_empty() {
+                            if current && options.word_sync && !line.words.is_empty() {
                                 let active = active_word(line, time);
                                 for (i, word) in line.words.iter().enumerate() {
                                     append(
@@ -593,88 +654,82 @@ pub fn view(
                                     );
                                 }
                             } else {
-                                append(text, Color32::WHITE.gamma_multiply(0.38 + 0.62 * alpha));
+                                append(text, Color32::WHITE);
                             }
-                            job.wrap.max_width = (ui.available_width() - 24.0).max(1.0);
+                            job.halign = options.alignment;
+                            job.wrap.max_width = ui.available_width().max(1.0);
                             let galley = ui.fonts(|fonts| fonts.layout_job(job));
                             let (row, response) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), galley.size().y + 16.0),
-                                egui::Sense::click(),
+                                if options.click_seek {
+                                    egui::Sense::click()
+                                } else {
+                                    egui::Sense::hover()
+                                },
                             );
                             response.widget_info(|| {
                                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text)
                             });
                             if ui.is_rect_visible(row) {
-                                let response = response
-                                    .clone()
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                let hover = studio::motion(
-                                    ui.ctx(),
-                                    response.id.with("lyric-glow"),
-                                    response.hovered() || response.has_focus(),
-                                    0.19,
-                                );
-                                if hover > 0.0 {
-                                    for (spread, opacity) in
-                                        [(5.0, 0.035), (3.0, 0.065), (1.0, 0.11)]
-                                    {
-                                        ui.painter().rect_filled(
-                                            row.expand(spread),
-                                            12,
-                                            theme.gamma_multiply(hover * opacity),
-                                        );
-                                    }
-                                    ui.painter().rect_stroke(
-                                        row,
-                                        10,
-                                        egui::Stroke::new(
-                                            1.0_f32,
-                                            theme.gamma_multiply(hover * 0.38),
-                                        ),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                let position = row.min + egui::vec2(12.0, 8.0);
-                                if !current && hover > 0.0 {
-                                    ui.painter().galley_with_override_text_color(
-                                        position,
-                                        galley,
-                                        Color32::WHITE.gamma_multiply(
-                                            (0.38 + 0.62 * alpha).max(0.38 + 0.62 * hover),
-                                        ),
-                                    );
+                                let response =
+                                    response.clone().on_hover_cursor(if options.click_seek {
+                                        egui::CursorIcon::PointingHand
+                                    } else {
+                                        egui::CursorIcon::Default
+                                    });
+                                let target = if current {
+                                    1.0
+                                } else if response.hovered() || response.has_focus() {
+                                    0.80
                                 } else {
-                                    ui.painter().galley(position, galley, Color32::WHITE);
+                                    0.38
+                                };
+                                let alpha =
+                                    lyric_fade(ui, follow.with(("ink", i)), target, animated);
+                                let position = egui::pos2(
+                                    egui::lerp(row.x_range(), options.alignment.to_factor()),
+                                    row.top() + 8.0,
+                                );
+                                let mut glyphs =
+                                    egui::epaint::TextShape::new(position, galley, Color32::WHITE)
+                                        .with_opacity_factor(alpha);
+                                let scale = 1.0 + 0.02 * emphasis;
+                                if scale != 1.0 {
+                                    let pivot = egui::pos2(position.x, row.center().y);
+                                    glyphs.transform(egui::emath::TSTransform::new(
+                                        pivot.to_vec2() * (1.0 - scale),
+                                        scale,
+                                    ));
                                 }
+                                ui.painter().add(glyphs);
                             }
                             if response.clicked() {
                                 action.seek = Some(line.time);
                             }
-                            if current && (previous != index || action.resync) {
-                                ui.scroll_to_rect(
-                                    response
-                                        .rect
-                                        .translate(egui::vec2(0.0, content.height() * 0.14)),
-                                    Some(egui::Align::Center),
+                            if current
+                                && ((options.auto_scroll && previous != Some((index, true)))
+                                    || resynced)
+                            {
+                                ui.scroll_with_delta_animation(
+                                    egui::vec2(0.0, lyric_follow_delta(row.top(), content)),
+                                    egui::style::ScrollAnimation::new(
+                                        1000.0,
+                                        egui::Rangef::new(0.18, 0.42),
+                                    ),
                                 );
                             }
                             ui.add_space(4.0);
                         }
                         attribution(ui);
-                        ui.add_space(content.height() * 0.60);
+                        ui.add_space(260.0_f32.max((content.height() - 180.0).min(420.0)));
                     });
             }
             Some(Ok(Lyrics::Plain(text))) => {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.set_width(content.width());
+                    ui.add_space(top_padding);
                     for line in text.lines() {
-                        ui.label(
-                            RichText::new(line)
-                                .family(studio::bold_family())
-                                .size(30.0)
-                                .color(Color32::from_gray(204)),
-                        );
-                        ui.add_space(20.0);
+                        text_row(ui, line, options, Color32::from_gray(204));
                     }
                     attribution(ui);
                 });
@@ -743,6 +798,48 @@ pub fn view(
             }
         },
     );
+    if chrome > 0.0 {
+        let edge = 60.0_f32.min(rect.height());
+        let mut fade = egui::Mesh::default();
+        let tint = top.gamma_multiply(0.85 * chrome);
+        fade.colored_vertex(rect.left_top(), tint);
+        fade.colored_vertex(rect.right_top(), tint);
+        fade.colored_vertex(
+            egui::pos2(rect.left(), rect.top() + edge),
+            Color32::TRANSPARENT,
+        );
+        fade.colored_vertex(
+            egui::pos2(rect.right(), rect.top() + edge),
+            Color32::TRANSPARENT,
+        );
+        fade.indices.extend([0, 1, 2, 2, 1, 3]);
+        ui.painter().add(fade);
+    }
+    let header = rect.shrink2(egui::vec2(24.0, 24.0));
+    if chrome > 0.0 {
+        let header = header.translate(egui::vec2(0.0, (chrome - 1.0) * 32.0));
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(header));
+        ui.set_opacity(chrome);
+        ui.horizontal(|ui| {
+            if has_sync {
+                let label = if offset.abs() >= 0.05 {
+                    format!("Sync lyrics  {offset:+.1} s")
+                } else {
+                    "Sync lyrics".into()
+                };
+                action.resync = studio::dialog_button(ui, &label, true, false)
+                    .on_hover_text("Align the highlighted line with the current playback position")
+                    .clicked();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                action.close = mode_button(ui, "×", "Close lyrics");
+            });
+        });
+    }
+    if action.resync {
+        ui.data_mut(|data| data.insert_temp(resync_id, true));
+        ui.ctx().request_repaint();
+    }
     action
 }
 
@@ -764,10 +861,73 @@ fn attribution(ui: &mut egui::Ui) {
     ui.label(RichText::new("Lyrics provided by LRCLIB").color(Color32::from_gray(145)));
 }
 
+pub fn text_row(
+    ui: &mut egui::Ui,
+    line: &str,
+    options: &crate::desktop_options::Options,
+    color: Color32,
+) {
+    let size = options.text_size as f32;
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        line,
+        0.,
+        egui::TextFormat {
+            font_id: egui::FontId::new(size, studio::bold_family()),
+            line_height: Some(size * options.spacing as f32 / 100.),
+            color,
+            ..Default::default()
+        },
+    );
+    job.halign = options.alignment;
+    job.wrap.max_width = ui.available_width().max(1.);
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    let (row, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), galley.size().y.max(size)),
+        egui::Sense::hover(),
+    );
+    let anchor = egui::pos2(
+        egui::lerp(row.x_range(), options.alignment.to_factor()),
+        row.top(),
+    );
+    ui.painter().galley(anchor, galley, color);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lyric_fade_reaches_exact_targets_without_jump_when_retargeted() {
+        let lit = LyricFade {
+            from: 0.38,
+            to: 1.0,
+            started: 5.0,
+        };
+        assert!((lit.at(5.0) - 0.38).abs() < 1e-6);
+        let middle = lit.at(5.15);
+        assert!(middle > 0.38 && middle < 1.0);
+        let hovered = LyricFade {
+            from: middle,
+            to: 0.8,
+            started: 5.15,
+        };
+        assert!((hovered.at(5.15) - middle).abs() < 1e-6);
+        assert!((hovered.at(5.45) - 0.8).abs() < 1e-6);
+        assert!((lyric_spring(0.0)).abs() < 1e-6);
+        assert_eq!(lyric_spring(1.0), 1.0);
+    }
+
+    #[test]
+    fn lyric_follow_keeps_the_compose_anchor_visible_at_small_sizes() {
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 74.0), egui::vec2(600.0, 500.0));
+        assert_eq!(lyric_follow_delta(354.0, viewport), -100.0);
+        assert_eq!(lyric_follow_delta(154.0, viewport), 100.0);
+        let tiny = egui::Rect::from_min_size(viewport.min, egui::vec2(300.0, 120.0));
+        let offset = lyric_follow_delta(354.0, tiny);
+        assert!(tiny.y_range().contains(354.0 + offset));
+    }
 
     #[test]
     fn repeated_lrc_timestamps_and_word_timings_survive() {

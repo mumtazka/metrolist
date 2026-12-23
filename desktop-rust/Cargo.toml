@@ -27,6 +27,13 @@ ureq = { version = "2.12", features = ["json"] }
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 unicode-normalization = "0.1.26"
 rfd = "0.15.4"
+tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+prost = "0.14"
+flate2 = "1"
+
+[profile.dev]
+debug = 0
+incremental = false
 
 [profile.release]
 strip = true

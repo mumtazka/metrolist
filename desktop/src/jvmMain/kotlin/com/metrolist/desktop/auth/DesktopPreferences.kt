@@ -65,6 +65,7 @@ data class DesktopConfig(
     val audioCacheSizeMb: Int = 100,
     val dynamicColorFromAlbumArt: Boolean = true,
     val sidebarPlaylistOrder: List<String> = emptyList(),
+    val libraryCollapsed: Boolean = false,
     /** Up to 10 most-recently played songs from search, newest first. */
     val recentSearches: List<RecentSearchEntry> = emptyList(),
     val listenTogetherServerUrl: String = "",

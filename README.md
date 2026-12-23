@@ -35,8 +35,10 @@ Enable **Settings → Desktop Playback Widgets → Wallpaper lyrics** to show th
 Run from the repository root:
 
 ```sh
-cargo run --release --locked --manifest-path desktop-rust/Cargo.toml
+./desktop-rust/build.sh run
 ```
+
+Use `./desktop-rust/build.sh` to compile without launching. Both commands clean the previous Metrolist release artifacts before compiling and reuse compiled dependencies. The script defaults to two build jobs. Set `CARGO_BUILD_JOBS=1` for lower peak memory.
 
 Playback loads libmpv at runtime (`libmpv.so.2` on Linux or `mpv-2.dll` on Windows). Use a matching architecture and install `yt-dlp` on PATH for YouTube playback. Local audio can be opened by path or by dropping a file into the window.
 
@@ -67,6 +69,14 @@ To run the application from Gradle:
 ```bash
 ./gradlew :desktop:run
 ```
+
+## Google sign-in with YouTube Data API
+
+**Sign In** opens Google in the default browser. After consent, a loopback callback returns the authorization code to Metrolist. The app uses the read-only YouTube scope to show the connected channel and its playlists, including private playlists. Google credentials and OAuth tokens are never used by the legacy YouTube Music endpoints. OAuth tokens are kept in memory for the current app session.
+
+For development, enable YouTube Data API v3 in a Google Cloud project, configure the external audience and test users, then create a **Desktop app** OAuth client. Put the downloaded credentials JSON at `~/.metrolist/google-oauth-client.json`, or set `METROLIST_GOOGLE_OAUTH_CONFIG` to its local path. Keep that file outside the repository. The app uses a random loopback port and does not require a hosted callback.
+
+For a public release, use a separate production Google Cloud project. Configure the homepage, privacy policy and audience, then complete the applicable Google OAuth verification before distributing production credentials with a release. Building the source does not deploy or verify an OAuth project.
 
 ## Desktop playback widgets
 

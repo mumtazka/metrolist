@@ -23,6 +23,14 @@ tasks.register<Delete>("clean") {
     delete(rootProject.layout.buildDirectory)
 }
 
+// Convenience entry point: this is a desktop-only project, but users commonly
+// invoke `./gradlew run` from the repository root. Forward it to Compose Desktop.
+tasks.register("run") {
+    group = "application"
+    description = "Runs the Metrolist desktop application"
+    dependsOn(":desktop:run")
+}
+
 subprojects {
     tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
         compilerOptions {

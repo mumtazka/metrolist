@@ -32,7 +32,7 @@ data class YouTubeClient(
             deviceMake = deviceMake,
             deviceModel = deviceModel,
             androidSdkVersion = androidSdkVersion,
-            gl = locale.gl,
+            gl = locale.gl.takeIf { it.isNotBlank() },
             hl = locale.hl.substringBefore('-').substringBefore('_').ifBlank { "en" },
             visitorData = visitorData
         ),

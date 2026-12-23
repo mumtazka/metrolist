@@ -65,6 +65,7 @@ class PlayerState {
      */
     var lyricsOffsetMs by mutableStateOf(350L)
     private var lyricsJob: Job? = null
+    private var autoplayJob: Job? = null
 
     private var positionJob: Job? = null
     private var resolveJob: Job? = null
@@ -86,12 +87,12 @@ class PlayerState {
     private var preparedNext: PlayerSong? = null
     private val poTokenGenerator = PoTokenGenerator()
     private val mpv = MpvAudioPlayer()
-    private val httpClient = OkHttpClient.Builder()
     internal val spectrumLevels get() = mpv.spectrumLevels
 
     internal fun enableSpectrum(enabled: Boolean) {
         mpv.spectrumEnabled = enabled
     }
+    private val httpClient = OkHttpClient.Builder()
         .proxy(YouTube.proxy)
         .build()
 
@@ -178,6 +179,7 @@ class PlayerState {
         retryJob?.cancel()
         stopStreamWatchdog()
         lyricsJob?.cancel()
+        autoplayJob?.cancel()
 
         val generation = ++playbackGeneration
         streamRetryCount = 0
@@ -523,9 +525,72 @@ class PlayerState {
                 playSong(queue[index])
             }
             RepeatMode.OFF -> if (queueIndex < queue.lastIndex) skipNext() else {
-                com.metrolist.desktop.data.StreamCache.setPlaybackActive(false)
+                // No manual next item: continue with YouTube Music-style
+                // recommendations, preferring the same artist first.
+                autoplayJob?.cancel()
+                val finished = currentSong
+                if (finished == null) {
+                    com.metrolist.desktop.data.StreamCache.setPlaybackActive(false)
+                } else {
+                    autoplayJob = scope.launch(Dispatchers.IO) {
+                        val recommendations = fetchAutoplayRecommendations(finished)
+                        if (recommendations.isEmpty() || currentSong?.id != finished.id) {
+                            com.metrolist.desktop.data.StreamCache.setPlaybackActive(false)
+                            return@launch
+                        }
+                        queue = queue + recommendations
+                        queueIndex = queue.lastIndex - recommendations.size
+                        skipNext()
+                    }
+                }
             }
         }
+    }
+
+    private suspend fun fetchAutoplayRecommendations(song: PlayerSong): List<PlayerSong> {
+        return runCatching {
+            // Cached playback must remain useful offline: prefer other cached
+            // tracks by the same artist before asking YouTube for more.
+            val artistNames = song.artist.split(',').map { it.trim() }.filter { it.isNotBlank() }
+            val cachedSameArtist = com.metrolist.desktop.data.StreamCache.entries
+                .asSequence()
+                .filter { it.id != song.id && it.artist.split(',').any { name ->
+                    artistNames.any { current -> name.trim().equals(current, ignoreCase = true) }
+                } }
+                .sortedByDescending { it.lastAccessedMs }
+                .take(8)
+                .map { entry ->
+                    PlayerSong(entry.id, entry.title, entry.artist, entry.albumArt, entry.durationMs)
+                }
+                .toList()
+            if (cachedSameArtist.isNotEmpty()) return@runCatching cachedSameArtist
+
+            val next = YouTube.next(com.metrolist.innertube.models.WatchEndpoint(videoId = song.id)).getOrNull()
+                ?: return@runCatching emptyList()
+            val endpoint = next.relatedEndpoint ?: return@runCatching emptyList()
+            val related = YouTube.related(endpoint).getOrNull() ?: return@runCatching emptyList()
+            val candidates = related.songs
+                .filter { it.id != song.id && !it.isVideoSong }
+                .distinctBy { it.id }
+            val sameArtist = candidates.filter { candidate ->
+                candidate.artists.any { artist -> artistNames.any { it.equals(artist.name, ignoreCase = true) } }
+            }
+            // Keep autoplay artist-focused. Only fall back to related artists
+            // when YouTube did not return any track by the current artist.
+            val ranked = (if (sameArtist.isNotEmpty()) sameArtist else candidates)
+                .distinctBy { it.id }
+                .take(8)
+            ranked
+                .map { item ->
+                    PlayerSong(
+                        id = item.id,
+                        title = item.title,
+                        artist = item.artists.joinToString { it.name },
+                        albumArt = item.thumbnail,
+                        durationMs = (item.duration ?: 210) * 1000L,
+                    )
+                }
+        }.onFailure { println("[Player] Autoplay recommendations failed: ${it.message}") }.getOrDefault(emptyList())
     }
 
     private fun hasReachedTrackEnd(): Boolean {
@@ -608,6 +673,24 @@ class PlayerState {
     fun seekTo(position: Long) {
         currentPosition = position.coerceIn(0L, duration)
         mpv.seekTo(position / 1000.0)
+    }
+
+    /**
+     * Re-anchor the currently displayed lyric line to the real mpv position.
+     * Useful after switching tabs/windows where the audio and lyric clock can
+     * appear to drift apart. The correction is deliberately bounded.
+     */
+    fun resyncLyrics() {
+        val position = currentPosition
+        val timedLines = lyrics.withIndex().filter { it.value.timeMs >= 0L }
+        if (timedLines.isEmpty()) return
+
+        val anchor = timedLines.firstOrNull { it.index == currentLyricIndex }
+            ?: timedLines.lastOrNull { it.value.timeMs <= position }
+            ?: timedLines.first()
+        lyricsOffsetMs = (anchor.value.timeMs - position).coerceIn(-5_000L, 5_000L)
+        currentLyricIndex = anchor.index
+        updateCurrentLyric()
     }
 
     fun skipNext() {

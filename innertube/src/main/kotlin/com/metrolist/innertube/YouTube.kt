@@ -795,6 +795,7 @@ object YouTube {
         val response = runCatching {
             innerTube.browse(WEB_REMIX, browseId = "FEmusic_home", params = params).body<BrowseResponse>()
         }.getOrElse { remixError ->
+            if (remixError is kotlinx.coroutines.CancellationException) throw remixError
             Logger.getLogger("YouTube").warning(
                 "WEB_REMIX home request failed; retrying with WEB: ${remixError.message}"
             )
@@ -1749,11 +1750,17 @@ object YouTube {
             .jsonPrimitive.content
     }
 
-    suspend fun accountInfo(): Result<AccountInfo> = runCatching {
-        innerTube.accountMenu(WEB_REMIX).body<AccountMenuResponse>()
-            .actions[0].openPopupAction.popup.multiPageMenuRenderer
-            .header?.activeAccountHeaderRenderer
-            ?.toAccountInfo()!!
+    suspend fun accountInfo(
+        cookie: String? = this.cookie,
+        visitorData: String? = this.visitorData,
+        dataSyncId: String? = this.dataSyncId,
+    ): Result<AccountInfo> = runCatching {
+        innerTube.accountMenu(WEB_REMIX, cookie, visitorData, dataSyncId).body<AccountMenuResponse>()
+            .actions.firstNotNullOfOrNull { action ->
+                action.openPopupAction?.popup?.multiPageMenuRenderer
+                    ?.header?.activeAccountHeaderRenderer?.toAccountInfo()
+                    ?.takeIf { it.name.isNotBlank() }
+            } ?: error("YouTube Music did not return an active account.")
     }
 
     suspend fun feedback(tokens: List<String>): Result<Boolean> = runCatching {

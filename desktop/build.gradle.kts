@@ -63,6 +63,7 @@ kotlin {
                 implementation("org.openjfx:javafx-controls:$javaFxVersion:${currentJavaFxClassifier()}")
                 implementation("org.openjfx:javafx-graphics:$javaFxVersion:${currentJavaFxClassifier()}")
                 implementation("org.openjfx:javafx-swing:$javaFxVersion:${currentJavaFxClassifier()}")
+                implementation("org.openjfx:javafx-media:$javaFxVersion:${currentJavaFxClassifier()}")
                 implementation("org.openjfx:javafx-web:$javaFxVersion:${currentJavaFxClassifier()}")
             }
         }
@@ -74,6 +75,7 @@ compose.desktop {
         mainClass = "com.metrolist.desktop.MainKt"
 
         nativeDistributions {
+            modules("jdk.httpserver", "java.net.http")
             targetFormats(TargetFormat.Deb, TargetFormat.Exe, TargetFormat.Dmg)
             packageName = "Metrolist"
             packageVersion = "13.3.0"

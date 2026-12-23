@@ -20,12 +20,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.*
 import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
@@ -85,6 +91,7 @@ fun LeftSidebarPanel(
     onPlaylistSelected: (PlaylistItem) -> Unit,
     onLocalPlaylistSelected: (LocalPlaylist) -> Unit,
     onCreatePlaylist: () -> Unit,
+    onCollapse: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val playlists = viewModel.userPlaylists
@@ -102,53 +109,32 @@ fun LeftSidebarPanel(
 
     Surface(
         modifier = modifier.fillMaxHeight(),
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
 
-            // ── Logo Header ──
             Row(
-                modifier = Modifier.padding(horizontal = 20.dp, vertical = 20.dp),
+                Modifier.fillMaxWidth().padding(start = 17.dp, end = 7.dp, top = 8.dp, bottom = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(
-                            Brush.linearGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.primary,
-                                    MaterialTheme.colorScheme.tertiary,
-                                )
-                            )
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        Icons.Rounded.MusicNote,
-                        contentDescription = "Logo",
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(24.dp),
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Column {
-                    Text(
-                        "Metrolist",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
+                Text("Library", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                IconButton(onClick = onCollapse, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Rounded.Menu, "Collapse library", Modifier.size(19.dp))
                 }
             }
 
-            // ── Main Navigation ──
             SidebarNavItem(
                 label = NavScreen.HOME.label,
                 icon = NavScreen.HOME.icon,
                 selected = currentScreen == NavScreen.HOME,
                 onClick = { onNavigate(NavScreen.HOME) },
+            )
+
+            SidebarNavItem(
+                label = "Search",
+                icon = Icons.Rounded.Search,
+                selected = currentScreen == NavScreen.SEARCH,
+                onClick = { onNavigate(NavScreen.SEARCH) },
             )
 
             Spacer(Modifier.height(8.dp))
@@ -247,7 +233,7 @@ fun LeftSidebarPanel(
                     )
                 }
 
-                if (!viewModel.isLoggedIn) {
+                if (!viewModel.hasYouTubeAccount) {
                     item {
                         Box(
                             Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
@@ -318,10 +304,11 @@ private fun SidebarNavItem(
     badgeText: String? = null,
 ) {
     var hovered by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
     val animatedBg by animateColorAsState(
         targetValue = when {
             selected -> MaterialTheme.colorScheme.primaryContainer
-            hovered  -> MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)
+            hovered || focused -> MaterialTheme.colorScheme.surfaceContainerHigh
             else     -> Color.Transparent
         },
         animationSpec = tween(durationMillis = 200),
@@ -334,11 +321,14 @@ private fun SidebarNavItem(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 2.dp)
+            .padding(horizontal = 10.dp, vertical = 2.dp)
+            .semantics { this.selected = selected }
+            .onFocusChanged { focused = it.hasFocus }
             .onPointerEvent(PointerEventType.Enter) { hovered = true }
             .onPointerEvent(PointerEventType.Exit)  { hovered = false },
-        shape = RoundedCornerShape(24.dp), // M3 Expressive stadium pill
+        shape = RoundedCornerShape(9.dp),
         color = animatedBg,
+        border = if (focused) BorderStroke(1.dp, MaterialTheme.colorScheme.primary) else null,
         onClick = onClick,
     ) {
         Row(
@@ -346,7 +336,7 @@ private fun SidebarNavItem(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(contentAlignment = Alignment.TopEnd) {
-                Icon(icon, label, tint = contentColor, modifier = Modifier.size(20.dp))
+                Icon(icon, null, tint = contentColor, modifier = Modifier.size(20.dp))
                 if (showBadge) {
                     Box(
                         Modifier
@@ -833,6 +823,11 @@ private fun SidebarReorderablePlaylistItem(
 @Composable
 fun TopBar(
     searchQuery: String,
+    searchFocusRequest: Int,
+    onSearchFocusHandled: () -> Unit,
+    onHome: () -> Unit,
+    allowRecentPopup: Boolean,
+    searchShortcut: String,
     onQueryChange: (String) -> Unit,
     onSearchFocused: () -> Unit,
     viewModel: DesktopViewModel,
@@ -848,15 +843,35 @@ fun TopBar(
     val density = LocalDensity.current
     var searchBarWidthDp by remember { mutableStateOf(0.dp) }
     var isGlobalSearchFocused by remember { mutableStateOf(false) }
+    val searchFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(searchFocusRequest) {
+        if (searchFocusRequest > 0) {
+            searchFocusRequester.requestFocus()
+            onSearchFocusHandled()
+        }
+    }
 
     // This must be tied to this field only. `isTextInputActive` also tracks dialog
     // fields so global keyboard shortcuts can be disabled while typing.
-    val showRecentDropdown = isGlobalSearchFocused && searchQuery.isBlank()
+    val showRecentDropdown = allowRecentPopup && isGlobalSearchFocused && searchQuery.isBlank()
         && viewModel.recentSearches.isNotEmpty()
+
+    if (!viewModel.hasYouTubeAccount) {
+        viewModel.loginError?.let { message ->
+            AlertDialog(
+                onDismissRequest = viewModel::clearLoginError,
+                title = { Text("YouTube sign-in") },
+                text = { Text(message) },
+                confirmButton = {
+                    TextButton(onClick = viewModel::clearLoginError) { Text("Close") }
+                },
+            )
+        }
+    }
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.background,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 0.dp,
     ) {
         Column {
@@ -866,7 +881,10 @@ fun TopBar(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // ── Back / Forward navigation buttons ──────────────────────────
+                StudioBrand(onHome)
+                Spacer(Modifier.width(14.dp))
+
+                // Global history stays accessible on every page.
                 IconButton(
                     onClick = onBack,
                     enabled = canGoBack,
@@ -913,8 +931,9 @@ fun TopBar(
                             )
                         },
                         modifier = Modifier
-                            .widthIn(max = 560.dp)
+                            .widthIn(max = 520.dp)
                             .fillMaxWidth()
+                            .focusRequester(searchFocusRequester)
                             .onGloballyPositioned { coordinates ->
                                 searchBarWidthDp = with(density) { coordinates.size.width.toDp() }
                                 onSearchBoundsChanged(coordinates.boundsInRoot())
@@ -930,7 +949,6 @@ fun TopBar(
                                     onDropdownBoundsChanged(null)
                                 }
                             }
-                            .clickable { onSearchFocused() }
                             .onPreviewKeyEvent { event ->
                                 // Escape dismisses search focus
                                 if (event.type == androidx.compose.ui.input.key.KeyEventType.KeyDown
@@ -949,24 +967,40 @@ fun TopBar(
                         ),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedContainerColor   = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.75f),
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                             focusedBorderColor      = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor    = Color.Transparent,
+                            unfocusedBorderColor    = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
                             cursorColor             = MaterialTheme.colorScheme.primary,
                         ),
-                        shape = RoundedCornerShape(28.dp),
+                        shape = RoundedCornerShape(12.dp),
                         singleLine = true,
                         leadingIcon = {
                             Icon(
-                                Icons.Rounded.Search, "Search",
-                                tint = MaterialTheme.colorScheme.primary,
+                                Icons.Rounded.Search, null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp),
                             )
                         },
                         trailingIcon = {
-                            androidx.compose.animation.AnimatedVisibility(searchQuery.isNotBlank()) {
-                                IconButton(onClick = { onQueryChange("") }) {
-                                    Icon(Icons.Rounded.Close, "Clear", modifier = Modifier.size(18.dp))
+                            if (searchQuery.isNotBlank()) {
+                                IconButton(onClick = {
+                                    onQueryChange("")
+                                    searchFocusRequester.requestFocus()
+                                }) {
+                                    Icon(Icons.Rounded.Close, "Clear search", modifier = Modifier.size(18.dp))
+                                }
+                            } else if (!isGlobalSearchFocused && searchBarWidthDp >= 300.dp) {
+                                Surface(
+                                    modifier = Modifier.padding(end = 10.dp),
+                                    shape = RoundedCornerShape(5.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                ) {
+                                    Text(
+                                        searchShortcut,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
                                 }
                             }
                         },
@@ -1057,7 +1091,7 @@ fun TopBar(
                 Spacer(Modifier.width(16.dp))
 
                 // Account badge
-                if (viewModel.isLoggedIn) {
+                if (viewModel.hasYouTubeAccount) {
                     val initials = viewModel.accountName
                         ?.split(" ")?.mapNotNull { it.firstOrNull()?.uppercaseChar() }
                         ?.take(2)?.joinToString("") ?: "?"
@@ -1079,6 +1113,8 @@ fun TopBar(
                     }
                 } else {
                     Surface(
+                        onClick = viewModel::signInWithGoogle,
+                        enabled = !viewModel.loginInProgress,
                         shape = RoundedCornerShape(20.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
@@ -1094,7 +1130,7 @@ fun TopBar(
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                "Sign In",
+                                if (viewModel.loginInProgress) "Waiting for Google…" else "Sign In",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -1195,29 +1231,44 @@ private fun RecentSearchRow(
 fun NowPlayingPanel(
     playerState: PlayerState,
     viewModel: DesktopViewModel,
+    onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(
         modifier = modifier.fillMaxHeight(),
         color = MaterialTheme.colorScheme.surfaceContainer,
     ) {
-        AnimatedContent(
-            targetState = playerState.showQueue,
-            transitionSpec = {
-                if (targetState) {
-                    (slideInHorizontally { it } + fadeIn()) togetherWith
-                    (slideOutHorizontally { -it } + fadeOut())
-                } else {
-                    (slideInHorizontally { -it } + fadeIn()) togetherWith
-                    (slideOutHorizontally { it } + fadeOut())
+        Column(Modifier.fillMaxSize()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                TabRow(
+                    selectedTabIndex = if (playerState.showQueue) 1 else 0,
+                    modifier = Modifier.weight(1f),
+                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                ) {
+                    Tab(
+                        selected = !playerState.showQueue,
+                        enabled = playerState.currentSong != null,
+                        onClick = { playerState.showQueue = false },
+                        text = { Text("Now playing", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    )
+                    Tab(
+                        selected = playerState.showQueue,
+                        onClick = { playerState.showQueue = true },
+                        text = { Text("Queue", maxLines = 1) },
+                    )
                 }
-            },
-            label = "RightPanelMode",
-        ) { showQueue ->
-            if (showQueue) {
-                QueuePanel(playerState = playerState)
-            } else {
-                NowPlayingContent(playerState = playerState, viewModel = viewModel)
+                IconButton(onClick = onClose, modifier = Modifier.padding(end = 4.dp).size(31.dp)) {
+                    Icon(Icons.Rounded.Close, "Close player panel", Modifier.size(16.dp))
+                }
+            }
+            AnimatedContent(
+                targetState = playerState.showQueue,
+                modifier = Modifier.weight(1f),
+                transitionSpec = { fadeIn(tween(170)) togetherWith fadeOut(tween(110)) },
+                label = "RightPanelMode",
+            ) { showQueue ->
+                if (showQueue) QueuePanel(playerState)
+                else NowPlayingContent(playerState, viewModel)
             }
         }
     }
@@ -1244,15 +1295,12 @@ private fun NowPlayingContent(
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Spacer(Modifier.height(8.dp))
-
-        // ── Album art with subtle ambient shadow ──
+        // Let the artwork provide the panel's color and texture.
         Box(
             Modifier
                 .fillMaxWidth()
                 .aspectRatio(1f)
-                .shadow(12.dp, RoundedCornerShape(16.dp))
-                .clip(RoundedCornerShape(16.dp))
+                .clip(RoundedCornerShape(9.dp))
                 .background(MaterialTheme.colorScheme.surfaceContainerHigh),
             contentAlignment = Alignment.Center,
         ) {
@@ -1309,7 +1357,8 @@ private fun NowPlayingContent(
         // ── Song title + artist ──
         Text(
             song.title,
-            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.fillMaxWidth(),
+            style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -1318,6 +1367,7 @@ private fun NowPlayingContent(
         Spacer(Modifier.height(4.dp))
         Text(
             song.artist,
+            modifier = Modifier.fillMaxWidth(),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 1,
@@ -1522,33 +1572,12 @@ fun QueuePanel(playerState: PlayerState) {
     val itemHeightPx = with(androidx.compose.ui.platform.LocalDensity.current) { 64.dp.toPx() }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "Queue",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-            Spacer(Modifier.weight(1f))
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            ) {
-                Text(
-                    "${queue.size} songs",
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
-        }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+        Text(
+            "${queue.size} tracks",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+        )
 
         LazyColumn(
             modifier = Modifier.fillMaxSize(),

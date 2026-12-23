@@ -37,6 +37,8 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
@@ -83,6 +85,9 @@ import com.metrolist.desktop.ui.LocalPlaylistNameDialog
 import com.metrolist.desktop.ui.NavScreen
 import com.metrolist.desktop.ui.NowPlayingPanel
 import com.metrolist.desktop.ui.TopBar
+import com.metrolist.desktop.ui.StudioHomeIntro
+import com.metrolist.desktop.ui.StudioPlaylistHeading
+import com.metrolist.desktop.ui.StudioRail
 import com.metrolist.desktop.ui.component.PlayingIndicator
 import com.metrolist.desktop.ui.component.FilterChipsRow
 import com.metrolist.desktop.ui.component.Material3SettingsGroup
@@ -140,6 +145,8 @@ fun main() = application {
     val viewModel = remember { DesktopViewModel(scope) }
     val playerState = remember { PlayerState() }
     val listenTogetherClient = remember { DesktopListenTogetherClient(playerState) }
+    var searchFocusRequest by remember { mutableIntStateOf(0) }
+    val isMac = remember { System.getProperty("os.name").contains("mac", ignoreCase = true) }
 
     Window(
         onCloseRequest = {
@@ -152,7 +159,12 @@ fun main() = application {
         state = windowState,
         onPreviewKeyEvent = { event ->
             if (event.type == KeyEventType.KeyDown) {
-                when (event.key) {
+                val shortcutModifier = if (isMac) event.isMetaPressed else event.isCtrlPressed
+                if (shortcutModifier && !event.isAltPressed && !event.isShiftPressed && event.key == Key.K) {
+                    playerState.showLyrics = false
+                    searchFocusRequest++
+                    true
+                } else when (event.key) {
                     // Text inputs own Space so searches and dialog fields can
                     // receive normal whitespace. Outside typing mode it is only
                     // a play/pause toggle for the already selected track.
@@ -262,6 +274,13 @@ fun main() = application {
         }
 
         var searchQuery by remember { mutableStateOf("") }
+        var libraryCollapsed by remember { mutableStateOf(savedConfig.libraryCollapsed) }
+
+        fun navigateStudio(screen: NavScreen) {
+            playerState.showLyrics = false
+            navHistory.navigate(screen)
+            if (screen == Screen.SEARCH) searchFocusRequest++
+        }
         var showCreateLocalPlaylistDialog by remember { mutableStateOf(false) }
         var searchFieldBounds by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
         var recentDropdownBounds by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
@@ -279,6 +298,24 @@ fun main() = application {
                 if (savedConfig.lyricsDisplayMode == "word") LyricsDisplayMode.WORD
                 else LyricsDisplayMode.LINE,
             )
+        }
+        var lyricsImmersive by remember { mutableStateOf(false) }
+        val lastLyricsPointerMove = remember { java.util.concurrent.atomic.AtomicLong(System.nanoTime()) }
+
+        // While the lyrics view is open, hide chrome after 20 seconds of idle.
+        // Any pointer movement immediately brings the normal app UI back.
+        LaunchedEffect(playerState.showLyrics, playerState.currentSong?.id) {
+            lyricsImmersive = false
+            if (playerState.showLyrics && playerState.currentSong != null) {
+                lastLyricsPointerMove.set(System.nanoTime())
+                while (playerState.showLyrics && playerState.currentSong != null) {
+                    delay(250L)
+                    if (System.nanoTime() - lastLyricsPointerMove.get() >= 20_000_000_000L) {
+                        lyricsImmersive = true
+                        break
+                    }
+                }
+            }
         }
         // Cache size: load saved value and initialize the StreamCache singleton
         var audioCacheSize by remember {
@@ -301,11 +338,13 @@ fun main() = application {
                 (manualThemeColor.blue * 255).toInt()
             val config = DesktopPreferences.load().copy(
                 pureBlack = pureBlack,
+                playbackWidgets = widgets,
                 themeColorArgb = argb,
                 lyricsPanelHeightDp = normalizeLyricsPanelHeight(lyricsPanelHeightDp),
                 lyricsDisplayMode = if (lyricsDisplayMode == LyricsDisplayMode.WORD) "word" else "line",
                 audioCacheSizeMb = (audioCacheSize.bytes / 1024 / 1024).toInt(),
                 dynamicColorFromAlbumArt = dynamicColor,
+                libraryCollapsed = libraryCollapsed,
             )
             DesktopPreferences.save(config)
         }
@@ -319,7 +358,6 @@ fun main() = application {
             viewModel.loadHome()
         }
 
-                playbackWidgets = widgets,
         // Auto-connect sync when logged in
         LaunchedEffect(viewModel.accountEmail) {
             val email = viewModel.accountEmail
@@ -404,8 +442,8 @@ fun main() = application {
             Surface(
                 modifier = Modifier
                     .fillMaxSize()
-                    .focusable()
                     .focusRequester(focusRequester)
+                    .focusable()
                     .onFocusEvent { state ->
                         if (state.isFocused) {
                             println("[KeyEvent] Window focused — media keys active")
@@ -423,100 +461,117 @@ fun main() = application {
                             viewModel.isTextInputActive = false
                             focusRequester.requestFocus()
                         }
+                    }
+                    .onPointerEvent(PointerEventType.Move) {
+                        if (playerState.showLyrics) {
+                            lyricsImmersive = false
+                            lastLyricsPointerMove.set(System.nanoTime())
+                        }
                     },
                 color = MaterialTheme.colorScheme.background,
             ) {
                 BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                     val totalWidth = maxWidth
-                    // Responsive breakpoints
-                    val showLeftSidebar  = totalWidth >= 600.dp
-                    val showRightPanel   = totalWidth >= 1100.dp && playerState.showRightPanel && (playerState.currentSong != null || playerState.showQueue)
-                    val leftWidth        = when {
-                        totalWidth >= 1600.dp -> 300.dp  // Full HD maximized (1920x1080)
-                        totalWidth >= 1200.dp -> 285.dp  // Standard desktop / 1080p windowed
-                        totalWidth >= 900.dp  -> 265.dp  // Medium window
-                        else                  -> 245.dp  // Compact window
+                    val compact = totalWidth < 1100.dp
+                    val useRail = libraryCollapsed
+                    val showRightPanel = totalWidth >= 900.dp && playerState.showRightPanel &&
+                        (playerState.currentSong != null || playerState.showQueue)
+                    val leftWidth = when {
+                        totalWidth >= 1600.dp -> 276.dp
+                        totalWidth >= 1200.dp -> 252.dp
+                        totalWidth < 820.dp -> 180.dp
+                        compact -> 208.dp
+                        else -> 228.dp
                     }
-                    val rightWidth       = 280.dp
+                    val rightWidth = if (compact) 244.dp else 280.dp
 
                     Column(modifier = Modifier.fillMaxSize()) {
+                        AnimatedVisibility(
+                            visible = !lyricsImmersive,
+                            enter = fadeIn(tween(350)) + expandVertically(),
+                            exit = fadeOut(tween(250)) + shrinkVertically(),
+                        ) {
+                            TopBar(
+                                searchQuery = searchQuery,
+                                searchFocusRequest = searchFocusRequest,
+                                onSearchFocusHandled = { searchFocusRequest = 0 },
+                                onHome = { navigateStudio(Screen.HOME) },
+                                allowRecentPopup = currentScreen != Screen.SEARCH,
+                                searchShortcut = if (isMac) "⌘ K" else "Ctrl K",
+                                onQueryChange = {
+                                    searchQuery = it
+                                    if (it.isNotBlank()) playerState.showLyrics = false
+                                },
+                                onSearchFocused = {
+                                    playerState.showLyrics = false
+                                    navHistory.navigate(Screen.SEARCH)
+                                },
+                                viewModel = viewModel,
+                                canGoBack    = navHistory.canGoBack,
+                                canGoForward = navHistory.canGoForward,
+                                onBack = {
+                                    navHistory.back()?.let { applyNavEntry(it) }
+                                },
+                                onForward = {
+                                    navHistory.forward()?.let { applyNavEntry(it) }
+                                },
+                                onRecentSearchPlay = { entry ->
+                                    playerState.showLyrics = false
+                                    playerState.playSong(
+                                        com.metrolist.desktop.player.PlayerSong(
+                                            id         = entry.videoId,
+                                            title      = entry.title,
+                                            artist     = entry.artistName,
+                                            albumArt   = entry.thumbnailUrl,
+                                            durationMs = 0L,
+                                        )
+                                    )
+                                    // Bump to top of recent list
+                                    viewModel.addRecentSearch(entry)
+                                },
+                                onSearchBoundsChanged = { searchFieldBounds = it },
+                                onDropdownBoundsChanged = { recentDropdownBounds = it },
+                            )
+                        }
                         Row(modifier = Modifier.weight(1f)) {
-
-                            // ── Left sidebar ──
-                            AnimatedVisibility(
-                                visible = showLeftSidebar,
-                                enter = slideInHorizontally() + fadeIn(),
-                                exit  = slideOutHorizontally() + fadeOut(),
-                            ) {
-                                LeftSidebarPanel(
-                                    currentScreen = currentScreen,
-                                    onNavigate = {
-                                        playerState.showLyrics = false
-                                        navHistory.navigate(it)
-                                    },
-                                    viewModel = viewModel,
-                                    selectedPlaylistId = viewModel.currentPlaylistId,
-                                    selectedLocalPlaylistId = viewModel.currentLocalPlaylistId,
-                                    onPlaylistSelected = { openPlaylistScreen(it.id) },
-                                    onLocalPlaylistSelected = { openLocalPlaylistScreen(it.id) },
-                                    onCreatePlaylist = {
-                                        playerState.showLyrics = false
-                                        navHistory.navigate(Screen.PLAYLIST)
-                                        showCreateLocalPlaylistDialog = true
-                                    },
-                                    modifier = Modifier.width(leftWidth),
-                                )
+                            if (!lyricsImmersive) {
+                                if (useRail) {
+                                    StudioRail(
+                                        current = currentScreen,
+                                        onNavigate = ::navigateStudio,
+                                        onExpand = {
+                                            libraryCollapsed = false
+                                            saveDesktopConfig()
+                                        },
+                                        modifier = Modifier.width(58.dp),
+                                    )
+                                } else {
+                                    LeftSidebarPanel(
+                                        currentScreen = currentScreen,
+                                        onNavigate = ::navigateStudio,
+                                        viewModel = viewModel,
+                                        selectedPlaylistId = viewModel.currentPlaylistId,
+                                        selectedLocalPlaylistId = viewModel.currentLocalPlaylistId,
+                                        onPlaylistSelected = { openPlaylistScreen(it.id) },
+                                        onLocalPlaylistSelected = { openLocalPlaylistScreen(it.id) },
+                                        onCreatePlaylist = {
+                                            navigateStudio(Screen.PLAYLIST)
+                                            showCreateLocalPlaylistDialog = true
+                                        },
+                                        onCollapse = {
+                                            libraryCollapsed = true
+                                            saveDesktopConfig()
+                                        },
+                                        modifier = Modifier.width(leftWidth),
+                                    )
+                                }
+                                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .36f))
                             }
 
-                            if (showLeftSidebar) {
-                                VerticalDivider(
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
-                                )
-                            }
-
-                            // ── Main content ──
                             Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
+                                modifier = Modifier.weight(1f).fillMaxHeight()
                                     .background(MaterialTheme.colorScheme.background),
                             ) {
-                                TopBar(
-                                    searchQuery = searchQuery,
-                                    onQueryChange = {
-                                        searchQuery = it
-                                        if (it.isNotBlank()) playerState.showLyrics = false
-                                    },
-                                    onSearchFocused = {
-                                        playerState.showLyrics = false
-                                        navHistory.navigate(Screen.SEARCH)
-                                    },
-                                    viewModel = viewModel,
-                                    canGoBack    = navHistory.canGoBack,
-                                    canGoForward = navHistory.canGoForward,
-                                    onBack = {
-                                        navHistory.back()?.let { applyNavEntry(it) }
-                                    },
-                                    onForward = {
-                                        navHistory.forward()?.let { applyNavEntry(it) }
-                                    },
-                                    onRecentSearchPlay = { entry ->
-                                        playerState.showLyrics = false
-                                        playerState.playSong(
-                                            com.metrolist.desktop.player.PlayerSong(
-                                                id         = entry.videoId,
-                                                title      = entry.title,
-                                                artist     = entry.artistName,
-                                                albumArt   = entry.thumbnailUrl,
-                                                durationMs = 0L,
-                                            )
-                                        )
-                                        // Bump to top of recent list
-                                        viewModel.addRecentSearch(entry)
-                                    },
-                                    onSearchBoundsChanged = { searchFieldBounds = it },
-                                    onDropdownBoundsChanged = { recentDropdownBounds = it },
-                                )
                                 Box(modifier = Modifier.weight(1f)) {
                                     if (playerState.showLyrics && playerState.currentSong != null) {
                                         SpotifyLyricsScreen(
@@ -528,16 +583,16 @@ fun main() = application {
                                         )
                                     } else {
                                         when (currentScreen) {
-                                            Screen.HOME      -> HomeScreen(
-                                                viewModel,
-                                                playerState,
+                                            Screen.HOME -> HomeScreen(
+                                                viewModel, playerState,
                                                 onOpenPlaylist = { openPlaylistScreen(it.id) },
+                                                onNavigate = ::navigateStudio,
                                             )
                                             Screen.SEARCH    -> SearchScreen(
                                                 viewModel,
                                                 searchQuery,
-                                                { searchQuery = it },
                                                 playerState,
+                                                onFocusSearch = { searchFocusRequest++ },
                                                 onOpenPlaylist = { openPlaylistScreen(it.id) },
                                             )
                                             Screen.LIBRARY   -> LibraryScreen(viewModel, playerState)
@@ -565,6 +620,7 @@ fun main() = application {
                                                     saveDesktopConfig()
                                                 },
                                                 dynamicColor, { dynamicColor = it },
+                                                widgets, { widgets = it }, wallpaperStatus,
                                             )
                                         }
                                     }
@@ -573,29 +629,31 @@ fun main() = application {
 
                             // ── Right now-playing panel ──
                             AnimatedVisibility(
-                                visible = showRightPanel,
+                                visible = showRightPanel && !lyricsImmersive,
                                 enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
                                 exit  = slideOutHorizontally(targetOffsetX = { it }) + fadeOut(),
                             ) {
-                                if (showRightPanel) {
-                                    Row {
-                                        VerticalDivider(
-                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
-                                        )
-                                        NowPlayingPanel(
-                                            playerState = playerState,
-                                            viewModel   = viewModel,
-                                            modifier    = Modifier.width(rightWidth),
-                                        )
-                                    }
+                                Row {
+                                    VerticalDivider(
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
+                                    )
+                                    NowPlayingPanel(
+                                        playerState = playerState,
+                                        viewModel = viewModel,
+                                        onClose = { playerState.showRightPanel = false },
+                                        modifier = Modifier.width(rightWidth),
+                                    )
                                 }
                             }
                         }
 
-                        if (playerState.currentSong != null) {
+                        AnimatedVisibility(
+                            visible = playerState.currentSong != null && !lyricsImmersive,
+                            enter = fadeIn(tween(350)) + expandVertically(expandFrom = Alignment.Bottom),
+                            exit = fadeOut(tween(250)) + shrinkVertically(shrinkTowards = Alignment.Bottom),
+                        ) {
                             PlayerBar(playerState, syncClient, viewModel)
                         }
-                                                widgets, { widgets = it }, wallpaperStatus,
                     }
                 }
             }
@@ -625,6 +683,11 @@ fun main() = application {
             }
         }
     }
+    PlaybackWidgetWindows(
+        playerState, widgets, pureBlack, themeColor,
+        fullscreen = windowState.placement == WindowPlacement.Fullscreen,
+        reportStatus = { wallpaperStatus = it },
+    ) { update -> widgets = update(widgets) }
 }
 
 
@@ -659,84 +722,52 @@ fun Modifier.hoverBackground(
 fun HomeScreen(
     viewModel: DesktopViewModel,
     playerState: PlayerState,
-    PlaybackWidgetWindows(
-        playerState, widgets, pureBlack, themeColor,
-        fullscreen = windowState.placement == WindowPlacement.Fullscreen,
-        reportStatus = { wallpaperStatus = it },
-    ) { update -> widgets = update(widgets) }
     onOpenPlaylist: (PlaylistItem) -> Unit,
+    onNavigate: (NavScreen) -> Unit,
 ) {
-    when {
-        viewModel.homeLoading && viewModel.homeSections.isEmpty() -> {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.height(16.dp))
-                    Text("Loading YouTube Music...", style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+    val sections = viewModel.homeSections
+    val mixTrack = remember(sections) {
+        sections.asSequence().flatMap { it.items.asSequence() }.filterIsInstance<SongItem>().firstOrNull()
+    }
+    val current = playerState.currentSong
+    val spotlight = current ?: mixTrack?.toPlayerSong()
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+        LazyColumn(
+            modifier = Modifier.widthIn(max = 1220.dp).fillMaxWidth().fillMaxHeight(),
+            contentPadding = PaddingValues(bottom = 28.dp),
+        ) {
+            item(key = "studio") {
+                StudioHomeIntro(
+                    feature = spotlight,
+                    current = current != null,
+                    playing = playerState.isPlaying,
+                    onFeature = {
+                        if (current != null) playerState.togglePlayPause()
+                        else mixTrack?.let(playerState::playSongItem)
+                    },
+                    onFind = { onNavigate(Screen.SEARCH) },
+                    onNavigate = onNavigate,
+                )
             }
-        }
-        viewModel.homeError != null && viewModel.homeSections.isEmpty() -> {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(Icons.Rounded.CloudOff, "Error",
-                        modifier = Modifier.size(64.dp),
-                        tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f))
-                    Spacer(Modifier.height(16.dp))
-                    Text("Failed to load", style = MaterialTheme.typography.titleMedium)
-                    Text(viewModel.homeError ?: "", style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(16.dp))
-                    FilledTonalButton(onClick = { viewModel.loadHome() }) {
-                        Icon(Icons.Rounded.Refresh, "Retry", Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Retry")
-                    }
-                }
+            items(sections) { section ->
+                HomeSectionView(section, playerState, onOpenPlaylist, viewModel)
             }
-        }
-        else -> {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 24.dp),
-            ) {
-                // Gradient header
-                item {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().height(140.dp)
-                            .background(
-                                Brush.verticalGradient(listOf(
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
-                                    MaterialTheme.colorScheme.background,
-                                ))
-                            )
-                            .padding(horizontal = 32.dp, vertical = 24.dp),
-                        contentAlignment = Alignment.BottomStart,
+            when {
+                viewModel.homeLoading -> item {
+                    Row(
+                        Modifier.fillMaxWidth().padding(24.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column {
-                            Text("Good ${getGreeting()}", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
-                            Text("What do you want to listen to?", style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text("Loading your mix…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-
-                // Real YouTube Music sections
-                items(viewModel.homeSections) { section ->
-                    HomeSectionView(
-                        section = section,
-                        playerState = playerState,
-                        onOpenPlaylist = onOpenPlaylist,
-                        viewModel = viewModel,
-                    )
-                }
-
-                if (viewModel.homeLoading) {
-                    item {
-                        Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(modifier = Modifier.size(24.dp))
-                        }
+                viewModel.homeError != null && sections.isEmpty() -> item {
+                    Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Your mix couldn’t load", style = MaterialTheme.typography.titleMedium)
+                        Text("Search and offline music are still available.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        TextButton(onClick = { viewModel.loadHome(force = true) }) { Text("Retry") }
                     }
                 }
             }
@@ -1088,25 +1119,71 @@ fun YTItemCard(
 fun SearchScreen(
     viewModel: DesktopViewModel,
     query: String,
-    onQueryChange: (String) -> Unit = {},
     playerState: PlayerState,
+    onFocusSearch: () -> Unit,
     onOpenPlaylist: (PlaylistItem) -> Unit,
 ) {
-    if (query.isBlank()) {
-        HomeScreen(
-            viewModel = viewModel,
-            playerState = playerState,
-            onOpenPlaylist = onOpenPlaylist,
-        )
-        return
+    var dispatchedQuery by remember { mutableStateOf("") }
+    val normalizedQuery = query.trim()
+    LaunchedEffect(normalizedQuery) {
+        if (normalizedQuery.isNotEmpty()) {
+            delay(320)
+            dispatchedQuery = normalizedQuery
+            viewModel.search(normalizedQuery)
+        } else {
+            dispatchedQuery = ""
+            viewModel.search("")
+        }
     }
 
-    // Debounced search
-    LaunchedEffect(query) {
-        if (query.isNotBlank()) {
-            delay(400) // debounce
-            viewModel.search(query)
+    if (normalizedQuery.isEmpty()) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 22.dp),
+        ) {
+            item {
+                Text("Search", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                Text("Find tracks, artists, albums, and playlists.",
+                    Modifier.padding(top = 5.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (viewModel.recentSearches.isEmpty()) {
+                    OutlinedButton(onClick = onFocusSearch, modifier = Modifier.padding(top = 12.dp),
+                        shape = RoundedCornerShape(7.dp)) { Text("Find music") }
+                } else {
+                    Row(Modifier.fillMaxWidth().padding(top = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Recently played from search", Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = viewModel::clearRecentSearches) { Text("Clear") }
+                    }
+                    HorizontalDivider()
+                }
+            }
+            items(viewModel.recentSearches, key = { it.videoId }) { entry ->
+                Surface(
+                    onClick = {
+                        playerState.playSong(PlayerSong(entry.videoId, entry.title, entry.artistName, entry.thumbnailUrl, 0L))
+                        viewModel.addRecentSearch(entry)
+                    },
+                    color = MaterialTheme.colorScheme.background,
+                    shape = RoundedCornerShape(7.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AsyncImage(entry.thumbnailUrl, null, Modifier.size(42.dp).clip(RoundedCornerShape(5.dp)))
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(entry.artistName, style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(Icons.Rounded.PlayArrow, null, Modifier.size(19.dp))
+                    }
+                }
+            }
         }
+        return
     }
 
     // Search results
@@ -1114,9 +1191,17 @@ fun SearchScreen(
         Spacer(Modifier.height(8.dp))
 
         when {
-            viewModel.searchLoading -> {
+            dispatchedQuery != normalizedQuery || viewModel.searchLoading -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()
+                }
+            }
+            viewModel.searchFailed -> {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Couldn’t load search results", style = MaterialTheme.typography.titleMedium)
+                        TextButton(onClick = { viewModel.search(normalizedQuery) }) { Text("Retry") }
+                    }
                 }
             }
             viewModel.searchResults.isEmpty() -> {
@@ -1241,15 +1326,10 @@ fun TopResultCard(
             .clickable {
                 when (item) {
                     is SongItem -> {
-                        val idx = searchSongs.indexOf(item).coerceAtLeast(0)
-                        val queue = searchSongs.map { s ->
-                            com.metrolist.desktop.player.PlayerSong(
-                                s.id, s.title,
-                                s.artists.joinToString { a -> a.name },
-                                s.thumbnail, (s.duration ?: 210) * 1000L,
-                            )
-                        }
-                        playerState.playQueue(queue, idx)
+                        // A search result is a single selection. Let autoplay
+                        // fill the next items from the same artist/related feed
+                        // instead of treating the whole search page as a queue.
+                        playerState.playSong(item.toPlayerSong())
                         viewModel.addRecentSearch(
                             com.metrolist.desktop.auth.RecentSearchEntry(
                                 videoId = item.id,
@@ -1489,15 +1569,7 @@ fun TopResultCard(
                         if (isThisSongPlaying) {
                             playerState.togglePlayPause()
                         } else {
-                            val idx = searchSongs.indexOf(item).coerceAtLeast(0)
-                            val queue = searchSongs.map { s ->
-                                com.metrolist.desktop.player.PlayerSong(
-                                    s.id, s.title,
-                                    s.artists.joinToString { a -> a.name },
-                                    s.thumbnail, (s.duration ?: 210) * 1000L,
-                                )
-                            }
-                            playerState.playQueue(queue, idx)
+                            playerState.playSong(item.toPlayerSong())
                             viewModel.addRecentSearch(
                                 com.metrolist.desktop.auth.RecentSearchEntry(
                                     videoId = item.id,
@@ -2214,6 +2286,61 @@ private fun LocalPlaylistSongRow(
     }
 }
 
+@Composable
+private fun StudioPlaylistActions(
+    hasSongs: Boolean,
+    onPlay: () -> Unit,
+    onShuffle: () -> Unit,
+    onDownload: () -> Unit,
+    onRename: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp)) {
+        Row(
+            Modifier.padding(bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(onClick = onPlay, enabled = hasSongs, shape = RoundedCornerShape(7.dp)) {
+                Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Play")
+            }
+            OutlinedButton(onClick = onShuffle, enabled = hasSongs, shape = RoundedCornerShape(7.dp)) {
+                Icon(Icons.Rounded.Shuffle, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Shuffle")
+            }
+            Box {
+                IconButton(
+                    onClick = { menuOpen = true },
+                    enabled = hasSongs || onRename != null || onDelete != null,
+                ) { Icon(Icons.Rounded.MoreHoriz, "Playlist actions") }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Download all") },
+                        enabled = hasSongs,
+                        onClick = { menuOpen = false; onDownload() },
+                        leadingIcon = { Icon(Icons.Rounded.Download, null) },
+                    )
+                    if (onRename != null) DropdownMenuItem(
+                        text = { Text("Rename") },
+                        onClick = { menuOpen = false; onRename() },
+                        leadingIcon = { Icon(Icons.Rounded.Edit, null) },
+                    )
+                    if (onDelete != null) DropdownMenuItem(
+                        text = { Text("Delete") },
+                        onClick = { menuOpen = false; onDelete() },
+                        leadingIcon = { Icon(Icons.Rounded.Delete, null) },
+                    )
+                }
+            }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .4f))
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PlaylistScreen(
@@ -2233,90 +2360,24 @@ fun PlaylistScreen(
             val songs = localPlaylist.songs.map { it.toPlayerSong() }
 
             Column(modifier = Modifier.fillMaxSize()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(220.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.24f),
-                                    MaterialTheme.colorScheme.background,
-                                )
-                            )
-                        )
-                        .padding(32.dp),
-                    contentAlignment = Alignment.BottomStart,
+                StudioPlaylistHeading(
+                    label = "LOCAL PLAYLIST",
+                    title = localPlaylist.name,
+                    detail = "${songs.size} ${if (songs.size == 1) "track" else "tracks"}",
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(20.dp),
-                    ) {
-                        PlaylistCollageThumbnail(
-                            playlist = localPlaylist,
-                            modifier = Modifier.size(140.dp),
-                            shape = RoundedCornerShape(18.dp),
-                            iconSize = 52.dp,
-                        )
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                "Your playlist",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                localPlaylist.name,
-                                style = MaterialTheme.typography.headlineLarge,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                "${songs.size} song${if (songs.size == 1) "" else "s"}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Button(
-                                    onClick = { if (songs.isNotEmpty()) playerState.playQueue(songs, 0) },
-                                    enabled = songs.isNotEmpty(),
-                                ) {
-                                    Icon(Icons.Rounded.PlayArrow, "Play", Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Play")
-                                }
-                                OutlinedButton(
-                                    onClick = { if (songs.isNotEmpty()) playerState.playQueue(songs.shuffled(), 0) },
-                                    enabled = songs.isNotEmpty(),
-                                ) {
-                                    Icon(Icons.Rounded.Shuffle, "Shuffle", Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Shuffle")
-                                }
-                                OutlinedButton(
-                                    onClick = { com.metrolist.desktop.data.DownloadManager.downloadSongs(songs) },
-                                    enabled = songs.isNotEmpty(),
-                                ) {
-                                    Icon(Icons.Rounded.Download, "Download all", Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Download all")
-                                }
-                                OutlinedButton(onClick = { showRenameDialog = true }) {
-                                    Icon(Icons.Rounded.Edit, "Rename", Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Rename")
-                                }
-                                OutlinedButton(onClick = { showDeleteDialog = true }) {
-                                    Icon(Icons.Rounded.Delete, "Delete", Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Delete")
-                                }
-                            }
-                        }
-                    }
+                    PlaylistCollageThumbnail(
+                        playlist = localPlaylist, modifier = Modifier.fillMaxSize(),
+                        shape = RoundedCornerShape(9.dp), iconSize = 42.dp,
+                    )
                 }
+                StudioPlaylistActions(
+                    hasSongs = songs.isNotEmpty(),
+                    onPlay = { playerState.playQueue(songs, 0) },
+                    onShuffle = { playerState.playQueue(songs.shuffled(), 0) },
+                    onDownload = { com.metrolist.desktop.data.DownloadManager.downloadSongs(songs) },
+                    onRename = { showRenameDialog = true },
+                    onDelete = { showDeleteDialog = true },
+                )
 
                 if (songs.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2535,102 +2596,28 @@ fun PlaylistScreen(
             val playerSongs = songs.map { it.toPlayerSong() }
 
             Column(modifier = Modifier.fillMaxSize()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(220.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.24f),
-                                    MaterialTheme.colorScheme.background,
-                                )
-                            )
-                        )
-                        .padding(32.dp),
-                    contentAlignment = Alignment.BottomStart,
+                StudioPlaylistHeading(
+                    label = "YOUTUBE MUSIC",
+                    title = onlinePlaylist.title,
+                    detail = subtitle.ifBlank { "${songs.size} tracks" },
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(20.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(140.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            AsyncImage(
-                                url = onlinePlaylist.thumbnail,
-                                contentDescription = onlinePlaylist.title,
-                                modifier = Modifier.fillMaxSize(),
-                                placeholder = {
-                                    Icon(
-                                        Icons.AutoMirrored.Rounded.QueueMusic,
-                                        null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-                                        modifier = Modifier.size(52.dp),
-                                    )
-                                },
+                    AsyncImage(
+                        onlinePlaylist.thumbnail, null, Modifier.fillMaxSize(),
+                        placeholder = {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.QueueMusic, null,
+                                modifier = Modifier.size(41.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                        }
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                "Playlist",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                onlinePlaylist.title,
-                                style = MaterialTheme.typography.headlineLarge,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            if (subtitle.isNotBlank()) {
-                                Text(
-                                    subtitle,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Button(
-                                    onClick = { if (playerSongs.isNotEmpty()) playerState.playQueue(playerSongs, 0) },
-                                    enabled = songs.isNotEmpty(),
-                                ) {
-                                    Icon(Icons.Rounded.PlayArrow, "Play", Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Play")
-                                }
-                                OutlinedButton(
-                                    onClick = { if (playerSongs.isNotEmpty()) playerState.playQueue(playerSongs.shuffled(), 0) },
-                                    enabled = songs.isNotEmpty(),
-                                ) {
-                                    Icon(Icons.Rounded.Shuffle, "Shuffle", Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Shuffle")
-                                }
-                                OutlinedButton(
-                                    onClick = { com.metrolist.desktop.data.DownloadManager.downloadSongs(playerSongs) },
-                                    enabled = songs.isNotEmpty(),
-                                ) {
-                                    Icon(Icons.Rounded.Download, "Download all", Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Download all")
-                                }
-                                OutlinedButton(onClick = onRetry) {
-                                    Icon(Icons.Rounded.Refresh, "Reload", Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Reload")
-                                }
-                            }
-                        }
-                    }
+                        },
+                    )
                 }
+                StudioPlaylistActions(
+                    hasSongs = playerSongs.isNotEmpty(),
+                    onPlay = { playerState.playQueue(playerSongs, 0) },
+                    onShuffle = { playerState.playQueue(playerSongs.shuffled(), 0) },
+                    onDownload = { com.metrolist.desktop.data.DownloadManager.downloadSongs(playerSongs) },
+                )
 
                 if (songs.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2651,14 +2638,6 @@ fun PlaylistScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        item {
-                            Text(
-                                "${songs.size} song${if (songs.size == 1) "" else "s"}",
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                         items(songs, key = { it.id }) { song ->
                             SearchResultRow(
                                 item = song,
@@ -2719,6 +2698,83 @@ fun LibraryScreen(viewModel: DesktopViewModel, playerState: PlayerState) {
 // ============================================================
 
 @Composable
+internal fun LikedSongsHeader(
+    signedIn: Boolean,
+    songCount: Int,
+    signingIn: Boolean,
+    onSignIn: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp, vertical = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(22.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(92.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Rounded.Favorite, null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(42.dp),
+                )
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    "YOUR LIBRARY",
+                    style = MaterialTheme.typography.labelSmall,
+                    letterSpacing = 1.3.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    "Liked Songs",
+                    style = MaterialTheme.typography.displaySmall,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-1).sp,
+                )
+                if (signedIn) {
+                    Text(
+                        "$songCount ${if (songCount == 1) "track" else "tracks"}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.48f))
+        if (!signedIn) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Sign in to sync your YouTube Music likes.",
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FilledTonalButton(
+                    onClick = onSignIn,
+                    enabled = !signingIn,
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.Login, null, Modifier.size(17.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (signingIn) "Waiting for Google…" else "Sign in with Google")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun LikedSongsScreen(viewModel: DesktopViewModel, playerState: PlayerState) {
     LaunchedEffect(viewModel.isLoggedIn) {
         if (viewModel.isLoggedIn) {
@@ -2740,75 +2796,12 @@ fun LikedSongsScreen(viewModel: DesktopViewModel, playerState: PlayerState) {
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // Hero Header (Spotify-like gradient)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(240.dp)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(
-                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                            MaterialTheme.colorScheme.background,
-                        )
-                    )
-                )
-                .padding(horizontal = 32.dp, vertical = 24.dp),
-            contentAlignment = Alignment.BottomStart,
-        ) {
-            Row(
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(24.dp),
-            ) {
-                // Gradient squircle cover
-                Box(
-                    modifier = Modifier
-                        .size(140.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(
-                            Brush.linearGradient(
-                                listOf(
-                                    MaterialTheme.colorScheme.primary,
-                                    MaterialTheme.colorScheme.tertiary,
-                                )
-                            )
-                        )
-                        .shadow(12.dp, RoundedCornerShape(18.dp)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        Icons.Rounded.Favorite,
-                        contentDescription = "Liked Songs",
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(60.dp),
-                    )
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        "Playlist",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        "Liked Songs",
-                        style = MaterialTheme.typography.headlineLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        if (viewModel.isLoggedIn) {
-                            "${songs.size} song${if (songs.size == 1) "" else "s"}"
-                        } else {
-                            "Sign in to sync your YouTube Music likes"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
+        LikedSongsHeader(
+            signedIn = viewModel.isLoggedIn,
+            songCount = songs.size,
+            signingIn = viewModel.loginInProgress,
+            onSignIn = { openGoogleLogin(viewModel) },
+        )
 
         // Action bar (Play all, Shuffle)
         if (songs.isNotEmpty()) {
@@ -2848,42 +2841,7 @@ fun LikedSongsScreen(viewModel: DesktopViewModel, playerState: PlayerState) {
 
         // Song list content
         when {
-            !viewModel.isLoggedIn -> {
-                Box(
-                    modifier = Modifier.fillMaxSize().padding(32.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            Icons.Rounded.FavoriteBorder,
-                            null,
-                            modifier = Modifier.size(64.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
-                        )
-                        Text(
-                            "Sign in to see your liked songs",
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        Text(
-                            "Your likes from YouTube Music will sync automatically",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        Button(
-                            onClick = { openGoogleLogin(viewModel) },
-                            shape = RoundedCornerShape(50),
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.Login, null, Modifier.size(18.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Text("Sign in with Google")
-                        }
-                    }
-                }
-            }
+            !viewModel.isLoggedIn -> Unit
 
             viewModel.likedSongsLoading -> {
                 Box(
@@ -3091,6 +3049,9 @@ fun SettingsScreen(
     audioCacheSize: com.metrolist.desktop.data.CacheSize,
     onAudioCacheSizeChanged: (com.metrolist.desktop.data.CacheSize) -> Unit,
     dynamicColor: Boolean, onDynamicColorChanged: (Boolean) -> Unit,
+    widgets: PlaybackWidgetsConfig,
+    onWidgetsChanged: (PlaybackWidgetsConfig) -> Unit,
+    wallpaperStatus: String?,
 ) {
     var cookieInput by remember { mutableStateOf("") }
     var showCookieDialog by remember { mutableStateOf(false) }
@@ -3112,19 +3073,19 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,
-    widgets: PlaybackWidgetsConfig,
-    onWidgetsChanged: (PlaybackWidgetsConfig) -> Unit,
-    wallpaperStatus: String?,
             )
             Spacer(Modifier.height(16.dp))
 
             // Account
             Material3SettingsGroupContainer(title = "Account") {
-                if (viewModel.isLoggedIn) {
+                if (viewModel.hasYouTubeAccount) {
                     Material3SettingsCard(shape = settingsCardShape(0, 1)) {
                         Material3SettingsRow(
                             title = viewModel.accountName ?: "Logged in",
-                            subtitle = viewModel.accountEmail ?: "YouTube Music account",
+                            subtitle = when {
+                                viewModel.usesYouTubeOAuth -> "YouTube playlists · Connected for this session"
+                                else -> viewModel.accountEmail ?: "YouTube Music account"
+                            },
                             icon = Icons.Rounded.Person,
                             isHighlighted = true,
                             trailingContent = {
@@ -3156,7 +3117,10 @@ fun SettingsScreen(
                                         ) {
                                             Icon(Icons.AutoMirrored.Rounded.Login, null, Modifier.size(18.dp))
                                             Spacer(Modifier.width(6.dp))
-                                            Text(if (viewModel.loginInProgress) "Signing in..." else "Sign in with Google")
+                                            Text(if (viewModel.loginInProgress) "Waiting for Google…" else "Sign in with Google")
+                                        }
+                                        if (viewModel.loginInProgress) {
+                                            TextButton(onClick = viewModel::cancelYouTubeSignIn) { Text("Cancel") }
                                         }
                                         OutlinedButton(
                                             onClick = {
@@ -3183,6 +3147,8 @@ fun SettingsScreen(
                 }
             }
 
+            PlaybackWidgetSettings(widgets, wallpaperStatus, onWidgetsChanged)
+
             // Appearance
             Material3SettingsGroupContainer(title = "Appearance") {
                 // Card 1: Dynamic color
@@ -3204,8 +3170,6 @@ fun SettingsScreen(
                 // Card 2: Pure black AMOLED background
                 Material3SettingsCard(shape = settingsCardShape(1, 3)) {
                     Material3SettingsRow(
-            PlaybackWidgetSettings(widgets, wallpaperStatus, onWidgetsChanged)
-
                         title = "Pure black background",
                         subtitle = "AMOLED-friendly deep black background across panels",
                         icon = Icons.Rounded.DarkMode,
@@ -4397,28 +4361,22 @@ fun PlayerBar(playerState: PlayerState, syncClient: DesktopSyncClient, viewModel
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 6.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f)),
+        tonalElevation = 0.dp,
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // ── Top Seeker Scrubber ──
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Slider(
-                    value = playerState.progressFraction,
-                    onValueChange = { playerState.seekTo((it * playerState.duration).toLong()) },
-                    modifier = Modifier.fillMaxWidth().height(14.dp),
-                    colors = SliderDefaults.colors(
-                        thumbColor = MaterialTheme.colorScheme.primary,
-                        activeTrackColor = MaterialTheme.colorScheme.primary,
-                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    ),
-                )
-            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.42f))
+            Slider(
+                value = playerState.progressFraction,
+                onValueChange = { playerState.seekTo((it * playerState.duration).toLong()) },
+                enabled = playerState.duration > 0L,
+                modifier = Modifier.fillMaxWidth().height(26.dp).padding(horizontal = 14.dp)
+                    .semantics { contentDescription = "Playback position" },
+                colors = SliderDefaults.colors(
+                    thumbColor = MaterialTheme.colorScheme.primary,
+                    activeTrackColor = MaterialTheme.colorScheme.primary,
+                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                ),
+            )
 
             // ── Main Controls Row ──
             Row(
@@ -4436,8 +4394,7 @@ fun PlayerBar(playerState: PlayerState, syncClient: DesktopSyncClient, viewModel
                     Box(
                         Modifier
                             .size(52.dp)
-                            .shadow(4.dp, RoundedCornerShape(10.dp))
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(7.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -4468,19 +4425,7 @@ fun PlayerBar(playerState: PlayerState, syncClient: DesktopSyncClient, viewModel
                             },
                         )
 
-                        if (playerState.isPlaying) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = 0.4f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                PlayingIndicator(
-                                    color = Color.White,
-                                    modifier = Modifier.height(18.dp),
-                                )
-                            }
-                        }
+
                     }
 
                     Spacer(Modifier.width(14.dp))
@@ -4601,7 +4546,7 @@ fun PlayerBar(playerState: PlayerState, syncClient: DesktopSyncClient, viewModel
                     Text(
                         "${playerState.currentTimeFormatted} / ${playerState.durationFormatted}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 
@@ -4641,7 +4586,7 @@ fun PlayerBar(playerState: PlayerState, syncClient: DesktopSyncClient, viewModel
                     Slider(
                         value = playerState.volume,
                         onValueChange = { playerState.volume = it },
-                        modifier = Modifier.width(90.dp),
+                        modifier = Modifier.width(90.dp).semantics { contentDescription = "Volume" },
                         colors = SliderDefaults.colors(
                             thumbColor = MaterialTheme.colorScheme.primary,
                             activeTrackColor = MaterialTheme.colorScheme.primary,
@@ -4992,6 +4937,9 @@ fun SpotifyLyricsScreen(
                 LyricsModeButton(Icons.Rounded.TextFields, "Word lyrics", displayMode == LyricsDisplayMode.WORD) {
                     onDisplayModeChange(LyricsDisplayMode.WORD)
                 }
+                if (hasSync) {
+                    LyricsModeButton(Icons.Rounded.Sync, "Sync lyrics", false, playerState::resyncLyrics)
+                }
             }
         }
 
@@ -5284,7 +5232,7 @@ private fun SpotifyLyricLineRow(
 // ============================================================
 
 fun openGoogleLogin(viewModel: DesktopViewModel) {
-    com.metrolist.desktop.auth.showGoogleLoginDialog(viewModel)
+    viewModel.signInWithGoogle()
 }
 
 fun getGreeting(): String {

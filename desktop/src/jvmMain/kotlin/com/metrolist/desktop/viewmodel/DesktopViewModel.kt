@@ -6,6 +6,8 @@ package com.metrolist.desktop.viewmodel
 
 import androidx.compose.runtime.*
 import com.metrolist.desktop.auth.DesktopPreferences
+import com.metrolist.desktop.auth.YouTubeOAuth
+import com.metrolist.desktop.auth.YouTubeOAuthException
 import com.metrolist.desktop.data.LocalPlaylist
 import com.metrolist.desktop.data.LocalPlaylistStore
 import com.metrolist.desktop.player.PlayerSong
@@ -43,6 +45,9 @@ class DesktopViewModel(private val scope: CoroutineScope) {
         private set
     var searchLoading by mutableStateOf(false)
         private set
+    private var homeJob: Job? = null
+    var searchFailed by mutableStateOf(false)
+        private set
     private var searchJob: Job? = null
 
     // ── Account ──
@@ -56,6 +61,42 @@ class DesktopViewModel(private val scope: CoroutineScope) {
         private set
     var loginError by mutableStateOf<String?>(null)
         private set
+    private var loginJob: Job? = null
+    private val youtubeOAuth by lazy { YouTubeOAuth() }
+    private var oauthSession by mutableStateOf<YouTubeOAuth.Session?>(null)
+    val hasYouTubeAccount: Boolean get() = isLoggedIn || oauthSession != null
+    val usesYouTubeOAuth: Boolean get() = oauthSession != null
+    private var playlistJob: Job? = null
+
+    fun signInWithGoogle() {
+        if (loginInProgress || hasYouTubeAccount) return
+        loginError = null
+        loginInProgress = true
+        loginJob = scope.launch {
+            try {
+                val session = youtubeOAuth.connect()
+                val channel = youtubeOAuth.channel(session)
+                val playlists = youtubeOAuth.playlists(session)
+                ensureActive()
+                oauthSession = session
+                accountName = channel
+                userPlaylists = playlists
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: YouTubeOAuthException) {
+                loginError = e.message
+            } catch (_: Exception) {
+                loginError = "Could not connect to Google or read your YouTube playlists. Try again."
+            } finally {
+                loginInProgress = false
+            }
+        }
+    }
+
+    fun cancelYouTubeSignIn() {
+        loginJob?.cancel()
+    }
+
 
     // ── Artist info (for now-playing panel) ──
     var artistPage by mutableStateOf<ArtistPage?>(null)
@@ -163,11 +204,11 @@ class DesktopViewModel(private val scope: CoroutineScope) {
 
     private fun initYouTube() {
         val config = DesktopPreferences.load()
-        if (config.cookie.isNotBlank()) {
+        if (!parseCookieString(config.cookie)["SAPISID"].isNullOrBlank()) {
             YouTube.cookie = config.cookie
             YouTube.visitorData = config.visitorData.ifBlank { null }
             YouTube.dataSyncId = config.dataSyncId.ifBlank { null }
-            isLoggedIn = config.cookie.contains("SAPISID")
+            isLoggedIn = true
             accountName = config.accountName.ifBlank { null }
             accountEmail = config.accountEmail.ifBlank { null }
             if (isLoggedIn) {
@@ -200,10 +241,11 @@ class DesktopViewModel(private val scope: CoroutineScope) {
 
     fun loadHome(force: Boolean = false) {
         if (homeLoading && !force) return
+        homeJob?.cancel()
         homeLoading = true
         homeError = null
-        scope.launch(Dispatchers.IO) {
-            YouTube.home().onSuccess { page ->
+        homeJob = scope.launch {
+            withContext(Dispatchers.IO) { YouTube.home() }.onSuccess { page ->
                 homeSections = page.sections
                 homeLoading = false
             }.onFailure { e ->
@@ -215,6 +257,7 @@ class DesktopViewModel(private val scope: CoroutineScope) {
 
     fun search(query: String) {
         searchJob?.cancel()
+        searchFailed = false
         if (query.isBlank()) {
             searchResults = emptyList()
             searchSummaries = emptyList()
@@ -224,9 +267,12 @@ class DesktopViewModel(private val scope: CoroutineScope) {
         searchLoading = true
         searchResults = emptyList()
         searchSummaries = emptyList()
-        searchJob = scope.launch(Dispatchers.IO) {
+        searchJob = scope.launch {
             try {
-                val summaries = YouTube.searchSummary(query).getOrThrow().summaries.toMutableList()
+                val summaries = withContext(Dispatchers.IO) { YouTube.searchSummary(query).getOrThrow() }.summaries
+                searchSummaries = summaries
+                searchResults = summaries.flatMap { it.items }.distinctBy { it.id }
+                searchLoading = false
 
                 // The mobile All tab normally receives a Songs section from the
                 // summary endpoint. Some queries only return Top result, while
@@ -235,23 +281,20 @@ class DesktopViewModel(private val scope: CoroutineScope) {
                 // as a fallback so desktop does not hide valid matches.
                 if (summaries.size == 1) {
                     val summaryIds = summaries.flatMap { it.items }.map { it.id }.toSet()
-                    val fallbackSongs = YouTube.search(query, YouTube.SearchFilter.FILTER_SONG)
+                    val fallbackSongs = withContext(Dispatchers.IO) { YouTube.search(query, YouTube.SearchFilter.FILTER_SONG) }
                         .getOrNull()
                         ?.items
                         ?.filterNot { it.id in summaryIds }
                         .orEmpty()
                     if (fallbackSongs.isNotEmpty()) {
-                        summaries += com.metrolist.innertube.pages.SearchSummary("Songs", fallbackSongs)
+                        searchSummaries = summaries + SearchSummary("Songs", fallbackSongs)
+                        searchResults = (searchResults + fallbackSongs).distinctBy { it.id }
                     }
                 }
-
-                searchSummaries = summaries
-                searchResults = summaries
-                    .flatMap { it.items }
-                    .distinctBy { it.id }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                searchFailed = true
                 searchResults = emptyList()
                 searchSummaries = emptyList()
             }
@@ -298,18 +341,30 @@ class DesktopViewModel(private val scope: CoroutineScope) {
     }
 
     fun openPlaylist(playlistId: String) {
+        playlistJob?.cancel()
         currentPlaylistId = playlistId
         currentLocalPlaylistId = null
         playlistLoading = true
         playlistError = null
         currentPlaylistPage = null
-        scope.launch(Dispatchers.IO) {
-            YouTube.playlist(playlistId).onSuccess { page ->
-                currentPlaylistPage = page
-                playlistLoading = false
-            }.onFailure { error ->
-                playlistError = error.message ?: "Failed to load playlist"
-                playlistLoading = false
+        val session = oauthSession
+        val privatePlaylist = userPlaylists.firstOrNull { it.id == playlistId }
+        playlistJob = scope.launch {
+            try {
+                val page = if (session != null && privatePlaylist != null) {
+                    youtubeOAuth.playlist(session, privatePlaylist)
+                } else {
+                    YouTube.playlist(playlistId).getOrThrow()
+                }
+                ensureActive()
+                if (currentPlaylistId == playlistId) currentPlaylistPage = page
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (currentPlaylistId == playlistId) playlistError =
+                    if (e is YouTubeOAuthException) e.message else "Failed to load playlist."
+            } finally {
+                if (isActive && currentPlaylistId == playlistId) playlistLoading = false
             }
         }
     }
@@ -455,66 +510,77 @@ class DesktopViewModel(private val scope: CoroutineScope) {
         val normalizedVisitorData = visitorData.trim()
         val normalizedDataSyncId = dataSyncId.trim().substringBefore("||")
 
-        if (!parseCookieString(normalizedCookie).containsKey("SAPISID")) {
+        if (parseCookieString(normalizedCookie)["SAPISID"].isNullOrBlank()) {
             val message = "The sign-in session is missing SAPISID. Try signing in again."
             loginError = message
             onFailure(message)
             return
         }
 
-        val previousCookie = YouTube.cookie
-        val previousVisitorData = YouTube.visitorData
-        val previousDataSyncId = YouTube.dataSyncId
-        val previousLoggedIn = isLoggedIn
-        val previousAccountName = accountName
-        val previousAccountEmail = accountEmail
-
         loginInProgress = true
         loginError = null
-        YouTube.cookie = normalizedCookie
-        YouTube.visitorData = normalizedVisitorData.ifBlank { null }
-        YouTube.dataSyncId = normalizedDataSyncId.ifBlank { null }
-
-        scope.launch {
-            val result = withContext(Dispatchers.IO) {
-                YouTube.accountInfo()
-            }
-
-            result.onSuccess { info ->
-                isLoggedIn = true
-                accountName = info.name
-                accountEmail = info.email
-                DesktopPreferences.save(
-                    DesktopPreferences.load().copy(
+        loginJob = scope.launch {
+            val account = try {
+                withTimeoutOrNull(20_000) {
+                    YouTube.accountInfo(
                         cookie = normalizedCookie,
-                        visitorData = normalizedVisitorData,
-                        dataSyncId = normalizedDataSyncId,
-                        accountName = info.name,
-                        accountEmail = info.email ?: "",
+                        visitorData = normalizedVisitorData.ifBlank { null },
+                        dataSyncId = normalizedDataSyncId.ifBlank { null },
                     )
-                )
-                loadHome(force = true)
-                loadUserPlaylists()
-                loadLikedSongs(force = true)
-                onSuccess()
-            }.onFailure { error ->
-                YouTube.cookie = previousCookie
-                YouTube.visitorData = previousVisitorData
-                YouTube.dataSyncId = previousDataSyncId
-                isLoggedIn = previousLoggedIn
-                accountName = previousAccountName
-                accountEmail = previousAccountEmail
-
-                val message = error.message ?: "Google sign-in failed. Please try again."
+                }
+            } finally {
+                loginInProgress = false
+            }
+            ensureActive()
+            val info = account?.getOrNull()
+            if (info == null) {
+                val message = if (account == null) {
+                    "Checking the Google session timed out. Try again."
+                } else {
+                    "YouTube Music could not verify the Google session. Sign in again and retry."
+                }
                 loginError = message
                 onFailure(message)
+                return@launch
             }
 
-            loginInProgress = false
+            YouTube.cookie = normalizedCookie
+            YouTube.visitorData = normalizedVisitorData.ifBlank { null }
+            YouTube.dataSyncId = normalizedDataSyncId.ifBlank { null }
+            isLoggedIn = true
+            accountName = info.name
+            accountEmail = info.email
+            DesktopPreferences.save(
+                DesktopPreferences.load().copy(
+                    cookie = normalizedCookie,
+                    visitorData = normalizedVisitorData,
+                    dataSyncId = normalizedDataSyncId,
+                    accountName = info.name,
+                    accountEmail = info.email.orEmpty(),
+                )
+            )
+            loadHome(force = true)
+            loadUserPlaylists()
+            loadLikedSongs(force = true)
+            onSuccess()
         }
     }
 
     fun logout() {
+        loginJob?.cancel()
+        if (oauthSession != null) {
+            playlistJob?.cancel()
+            oauthSession = null
+            userPlaylists = emptyList()
+            currentPlaylistPage = null
+            currentPlaylistId = null
+            playlistLoading = false
+            playlistError = null
+            loginError = null
+            accountName = null
+            return
+        }
+        loginError = null
         YouTube.cookie = null
         YouTube.visitorData = null
         YouTube.dataSyncId = null
