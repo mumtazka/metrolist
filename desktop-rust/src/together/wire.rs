@@ -240,6 +240,7 @@ impl Song {
             return None;
         }
         Some(Track {
+            content: Default::default(),
             id: self.id.clone(),
             title: self.title.clone(),
             artist: self.artist.clone(),

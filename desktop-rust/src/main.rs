@@ -108,6 +108,7 @@ struct LyricsLookup {
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(default)]
 struct Preferences {
+    content_filters: catalog::ContentFilters,
     desktop: desktop_options::Options,
     together: together::Options,
     schedule: backup::Schedule,
@@ -141,6 +142,7 @@ struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            content_filters: Default::default(),
             desktop: Default::default(),
             together: Default::default(),
             schedule: Default::default(),
@@ -579,6 +581,7 @@ impl Desktop {
                     self.album_art.qa_set(&url, texture);
                 }
                 Track {
+                    content: Default::default(),
                     id,
                     title: format!("QA track {:02}", index + 1),
                     artist: format!("Synthetic artist {}", index % 7 + 1),
@@ -797,6 +800,7 @@ impl Desktop {
         }
         let metadata = metadata?;
         Some(Track {
+            content: Default::default(),
             id: self.playback_source.clone()?,
             title: metadata.title.clone().or_else(|| self.current.clone())?,
             artist: metadata.artist.clone()?,
@@ -1675,7 +1679,10 @@ impl Desktop {
             .iter()
             .map(|entry| &entry.track)
             .chain(&self.preferences.recent_searches)
-            .filter(|track| seen.insert(track.id.as_str()))
+            .filter(|track| {
+                self.preferences.content_filters.allows_track(track)
+                    && seen.insert(track.id.as_str())
+            })
             .take(18)
             .cloned()
             .collect::<Vec<_>>();
@@ -1728,11 +1735,19 @@ impl Desktop {
             self.sections
                 .iter()
                 .flat_map(|section| &section.items)
+                .filter(|item| self.preferences.content_filters.allows(item))
                 .find_map(|item| match item {
                     Item::Song(track) => Some(track.clone()),
                     _ => None,
                 })
-                .or_else(|| self.results.as_ref().ok()?.first().cloned())
+                .or_else(|| {
+                    self.results
+                        .as_ref()
+                        .ok()?
+                        .iter()
+                        .find(|track| self.preferences.content_filters.allows_track(track))
+                        .cloned()
+                })
         });
         let art = if current.is_some() {
             self.album_art
@@ -1850,9 +1865,17 @@ impl Desktop {
         } else {
             self.sections.as_slice()
         };
+        let filters = self.preferences.content_filters;
         let mut selected = None;
         for (index, section) in sections.iter().enumerate() {
-            if section.items.is_empty() {
+            // Keep the unfiltered page and cursors cached; changing preferences is reversible.
+            let visible = section
+                .items
+                .iter()
+                .filter(|item| filters.allows(item))
+                .collect::<Vec<_>>();
+            let items = visible.as_slice();
+            if items.is_empty() {
                 continue;
             }
             ui.add_space(16.0);
@@ -1864,12 +1887,9 @@ impl Desktop {
             } else {
                 (width / 4.0).clamp(104.0, 168.0)
             };
-            let rows = if section.items.len() >= 12
+            let rows = if items.len() >= 12
                 && index == 0
-                && section
-                    .items
-                    .iter()
-                    .all(|item| matches!(item, Item::Song(_)))
+                && items.iter().all(|item| matches!(item, Item::Song(_)))
             {
                 3
             } else {
@@ -1902,10 +1922,10 @@ impl Desktop {
             let output=scroll.show(ui,|ui| {
                 ui.spacing_mut().item_spacing=egui::vec2(6.0,6.0);
                 ui.horizontal(|ui| {
-                    for (column,items) in section.items.chunks(rows).enumerate() {
+                    for (column,items) in items.chunks(rows).enumerate() {
                         ui.push_id(column,|ui| ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing=egui::vec2(0.0,6.0);
-                            for item in items {
+                            for &item in items {
                                 let (_,title,_,url)=item.parts();
                                 let song_art=match item {Item::Song(track)=>track.cover_url(),_=>None};
                                 let artist=item.category()==Category::Artist;
@@ -2145,6 +2165,9 @@ impl Desktop {
                         .items
                         .iter()
                         .filter(|item| {
+                            if !self.preferences.content_filters.allows(item) {
+                                return false;
+                            }
                             if let Some(category) = self.search_category {
                                 category == item.category() && seen.insert(item.parts().0)
                             } else {
@@ -2311,6 +2334,11 @@ impl Desktop {
                 return;
             }
         };
+        let tracks = tracks
+            .iter()
+            .filter(|track| self.preferences.content_filters.allows_track(track))
+            .cloned()
+            .collect::<Vec<_>>();
         let p = theme::palette(ui.ctx());
         let has_songs = !tracks.is_empty();
         let count = tracks.len();
@@ -5945,6 +5973,7 @@ impl Desktop {
             ("Storage", "Download"),
             ("Backup & restore", "Refresh"),
             ("Listen Together", "Together"),
+            ("Content", "MusicNote"),
         ];
         let panel = ui.available_rect_before_wrap();
         let width = panel.width().min(1240.0);
@@ -6153,6 +6182,13 @@ impl Desktop {
                 found = true;
                 self.storage_settings(ui);
             }
+            if matches_section(
+                8,
+                "content hide explicit video music songs youtube shorts filter catalog",
+            ) {
+                found = true;
+                self.content_settings(ui);
+            }
             if !found {
                 ui.label("No matching settings");
             }
@@ -6287,6 +6323,38 @@ impl Desktop {
             self.sign_in(&ctx);
         }
         ui.add_space(16.0);
+    }
+    fn content_settings(&mut self, ui: &mut egui::Ui) {
+        studio::eyebrow(ui, "CONTENT");
+        let filters = &mut self.preferences.content_filters;
+        for (index, (label, detail, enabled)) in [
+            (
+                "Hide explicit content",
+                "Hide songs and albums marked explicit",
+                &mut filters.hide_explicit,
+            ),
+            (
+                "Hide video songs",
+                "Hide songs tagged as videos rather than audio tracks",
+                &mut filters.hide_video_songs,
+            ),
+            (
+                "Hide YouTube Shorts",
+                "Hide Shorts playlists",
+                &mut filters.hide_youtube_shorts,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            studio::settings_card(ui, index, 3, |ui| {
+                studio::settings_row(ui, "♫", label, detail, |ui| {
+                    studio::switch(ui, label, enabled);
+                });
+            });
+        }
+        ui.add_space(8.0);
+        ui.label("Applies to catalog feeds and online playlist results. Items without metadata may remain visible.");
     }
     fn playback_section(&mut self, ui: &mut egui::Ui) {
         studio::eyebrow(ui, "PLAYBACK");

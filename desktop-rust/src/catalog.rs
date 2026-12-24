@@ -3,6 +3,8 @@ use std::{collections::HashSet, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Track {
+    #[serde(default)]
+    pub content: ContentMetadata,
     pub id: String,
     pub title: String,
     pub artist: String,
@@ -12,6 +14,83 @@ pub struct Track {
     pub artwork: Option<String>,
     #[serde(default, alias = "durationMs")]
     pub duration_ms: Option<u64>,
+}
+
+/// Metadata supplied by the catalog; missing data is not a clean-content guarantee.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ContentMetadata {
+    pub explicit: Option<bool>,
+    pub music_video_type: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ContentFilters {
+    pub hide_explicit: bool,
+    pub hide_video_songs: bool,
+    pub hide_youtube_shorts: bool,
+}
+
+impl ContentFilters {
+    pub fn allows_track(self, track: &Track) -> bool {
+        !(self.hide_explicit && track.content.explicit == Some(true)
+            || self.hide_video_songs
+                && track
+                    .content
+                    .music_video_type
+                    .as_deref()
+                    .is_some_and(|kind| kind != "MUSIC_VIDEO_TYPE_ATV"))
+    }
+    pub fn allows(self, item: &Item) -> bool {
+        match item {
+            Item::Song(track) => self.allows_track(track),
+            Item::Browse {
+                category,
+                id,
+                explicit,
+                ..
+            } => {
+                !(self.hide_explicit && *category == Category::Album && *explicit == Some(true)
+                    || self.hide_youtube_shorts
+                        && *category == Category::Playlist
+                        && id.strip_prefix("VL").unwrap_or(id).starts_with("SS"))
+            }
+        }
+    }
+}
+
+fn explicit_badge(renderer: &Value) -> Option<bool> {
+    renderer
+        .get("badges")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|badge| {
+            badge
+                .pointer("/musicInlineBadgeRenderer/icon/iconType")
+                .and_then(Value::as_str)
+                == Some("MUSIC_EXPLICIT_BADGE")
+        })
+        .then_some(true)
+}
+
+fn content_metadata(renderer: &Value) -> ContentMetadata {
+    let music_video_type = [
+        "/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint",
+        "/thumbnailOverlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint",
+        "/navigationEndpoint",
+        "/onTap",
+        "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint",
+    ].into_iter().filter_map(|path| renderer.pointer(path))
+        .find_map(|endpoint| ["watchEndpoint", "watchPlaylistEndpoint"].into_iter().find_map(|key|
+            endpoint.get(key)?.pointer("/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                .and_then(Value::as_str).filter(|kind| !kind.is_empty() && kind.len() <= 128)
+        )).map(str::to_owned);
+    ContentMetadata {
+        explicit: explicit_badge(renderer),
+        music_video_type,
+    }
 }
 
 impl Track {
@@ -239,6 +318,7 @@ fn radio_tracks(entries: &[Value], seed: &str) -> Vec<Track> {
                 .pointer("/longBylineText/runs")
                 .or_else(|| item.pointer("/shortBylineText/runs"));
             Some(Track {
+                content: content_metadata(item),
                 id: id.to_owned(),
                 title: title.to_owned(),
                 artist: artist_name(byline).to_owned(),
@@ -386,6 +466,7 @@ pub enum Item {
     Song(Track),
     Browse {
         category: Category,
+        explicit: Option<bool>,
         id: String,
         title: String,
         detail: String,
@@ -712,6 +793,7 @@ fn parse_item(value: &Value) -> Option<Item> {
             .filter(|id| valid_id(id))
         {
             return Some(Item::Song(Track {
+                content: content_metadata(item),
                 id: id.into(),
                 title: title.into(),
                 artist: artist_name(subtitle).into(),
@@ -744,7 +826,7 @@ fn parse_item(value: &Value) -> Option<Item> {
             "MUSIC_PAGE_TYPE_ALBUM" | "MUSIC_PAGE_TYPE_AUDIOBOOK" => Category::Album,
             "MUSIC_PAGE_TYPE_PLAYLIST" => Category::Playlist,
             _ if id.starts_with("MPRE") => Category::Album,
-            _ if id.starts_with("VL") => Category::Playlist,
+            _ if id.starts_with("VL") || id.starts_with("SS") => Category::Playlist,
             _ if id.starts_with("UC") => Category::Artist,
             _ => return None,
         };
@@ -756,6 +838,7 @@ fn parse_item(value: &Value) -> Option<Item> {
             .collect::<String>();
         return Some(Item::Browse {
             category,
+            explicit: explicit_badge(item),
             id: id.into(),
             title: title.into(),
             detail,
@@ -963,6 +1046,7 @@ mod tests {
         assert_eq!(
             result,
             vec![Track {
+                content: Default::default(),
                 id: "dQw4w9WgXcQ".into(),
                 title: "Song".into(),
                 artist: "Example Band".into(),
@@ -1120,5 +1204,119 @@ fn live_metadata_continuation_shapes() {
         );
     } else {
         println!("No filtered-search cursor supplied by server");
+    }
+}
+
+#[cfg(test)]
+mod content_filter_tests {
+    use super::*;
+
+    fn song(kind: Option<&str>, explicit: bool) -> Item {
+        let mut renderer = json!({
+            "title": {"runs":[{"text":"Synthetic song"}]},
+            "navigationEndpoint":{"watchEndpoint":{"videoId":"example0001"}},
+        });
+        if let Some(kind) = kind {
+            renderer["navigationEndpoint"]["watchEndpoint"]["watchEndpointMusicSupportedConfigs"] =
+                json!({"watchEndpointMusicConfig":{"musicVideoType":kind}});
+        }
+        if explicit {
+            renderer["badges"] =
+                json!([{"musicInlineBadgeRenderer":{"icon":{"iconType":"MUSIC_EXPLICIT_BADGE"}}}]);
+        }
+        parse_item(&json!({"musicTwoRowItemRenderer":renderer})).unwrap()
+    }
+
+    #[test]
+    fn preferences_hide_only_marked_items_and_keep_unknown_metadata() {
+        let audio = song(Some("MUSIC_VIDEO_TYPE_ATV"), false);
+        let video = song(Some("MUSIC_VIDEO_TYPE_OMV"), false);
+        let marked = song(Some("MUSIC_VIDEO_TYPE_ATV"), true);
+        let unknown = song(None, false);
+        let all = [&audio, &video, &marked, &unknown];
+        assert!(
+            all.iter()
+                .all(|item| ContentFilters::default().allows(item))
+        );
+        let explicit = ContentFilters {
+            hide_explicit: true,
+            ..Default::default()
+        };
+        assert!(explicit.allows(&video));
+        assert!(!explicit.allows(&marked));
+        let video_filter = ContentFilters {
+            hide_video_songs: true,
+            ..Default::default()
+        };
+        assert!(video_filter.allows(&marked));
+        assert!(!video_filter.allows(&video));
+        assert!(video_filter.allows(&unknown));
+        let combined = ContentFilters {
+            hide_explicit: true,
+            hide_video_songs: true,
+            hide_youtube_shorts: true,
+        };
+        assert!(combined.allows(&audio));
+        assert!(combined.allows(&unknown));
+        assert!(!combined.allows(&video));
+        assert!(!combined.allows(&marked));
+        let Item::Song(track) = unknown else {
+            panic!("not a song")
+        };
+        assert_eq!(track.content.explicit, None);
+        assert_eq!(track.content.music_video_type, None);
+    }
+
+    #[test]
+    fn browse_album_explicit_and_shorts_ids_match_original_predicates() {
+        let browse = |id: &str| {
+            parse_item(&json!({"musicTwoRowItemRenderer":{
+                "title":{"runs":[{"text":"Synthetic item"}]},
+                "navigationEndpoint":{"browseEndpoint":{"browseId":id}},
+                "badges":[{"musicInlineBadgeRenderer":{"icon":{"iconType":"MUSIC_EXPLICIT_BADGE"}}}]
+            }}))
+            .unwrap()
+        };
+        let filter = ContentFilters {
+            hide_explicit: true,
+            hide_youtube_shorts: true,
+            ..Default::default()
+        };
+        assert!(!filter.allows(&browse("MPREalbum")));
+        assert!(!filter.allows(&browse("VLSSshorts")));
+        assert!(!filter.allows(&browse("SSshorts")));
+        assert!(filter.allows(&browse("VLregular")));
+        assert!(filter.allows(&browse("UCartist")));
+    }
+
+    #[test]
+    fn overlay_metadata_takes_priority_and_legacy_tracks_remain_readable() {
+        let renderer = json!({
+            "navigationEndpoint":{"watchEndpoint":{"watchEndpointMusicSupportedConfigs":{"watchEndpointMusicConfig":{"musicVideoType":"MUSIC_VIDEO_TYPE_ATV"}}}},
+            "overlay":{"musicItemThumbnailOverlayRenderer":{"content":{"musicPlayButtonRenderer":{"playNavigationEndpoint":{
+                "watchEndpoint":{"watchEndpointMusicSupportedConfigs":{"watchEndpointMusicConfig":{"musicVideoType":"MUSIC_VIDEO_TYPE_OMV"}}}
+            }}}}}
+        });
+        assert_eq!(
+            content_metadata(&renderer).music_video_type.as_deref(),
+            Some("MUSIC_VIDEO_TYPE_OMV")
+        );
+        let old: Track = serde_json::from_value(
+            json!({"id":"example0001", "title":"Synthetic", "artist":"Unknown"}),
+        )
+        .unwrap();
+        assert_eq!(old.content, ContentMetadata::default());
+        let settings: ContentFilters = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(settings, ContentFilters::default());
+        let settings = ContentFilters {
+            hide_explicit: true,
+            hide_video_songs: false,
+            hide_youtube_shorts: true,
+        };
+        assert_eq!(
+            serde_json::from_value::<ContentFilters>(serde_json::to_value(settings).unwrap())
+                .unwrap(),
+            settings
+        );
     }
 }

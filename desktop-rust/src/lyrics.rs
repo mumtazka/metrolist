@@ -1099,6 +1099,7 @@ lines:
     #[ignore = "requires network access to LRCLIB"]
     fn live_lrclib_returns_word_sync_for_nod_krai() {
         let track = Track {
+            content: Default::default(),
             id: String::new(),
             title: "Nod-Krai".into(),
             artist: "HOYO-MiX, AURORA".into(),
@@ -1165,6 +1166,7 @@ lines:
     #[test]
     fn tolerates_null_and_rejects_wrong_edits_and_artists() {
         let track = Track {
+            content: Default::default(),
             id: "dQw4w9WgXcQ".into(),
             title: "Nod-Krai".into(),
             artist: "HOYO-MiX, AURORA".into(),

@@ -143,6 +143,7 @@ mod tests {
 
     fn song(id: &str, title: &str, artist: &str) -> Item {
         Item::Song(Track {
+            content: Default::default(),
             id: id.into(),
             title: title.into(),
             artist: artist.into(),

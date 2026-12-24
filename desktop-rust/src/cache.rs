@@ -127,6 +127,7 @@ mod tests {
             std::env::temp_dir().join(format!("metrolist-cache-test-{}", library::id().unwrap()));
         fs::create_dir(&root).unwrap();
         let track = Track {
+            content: Default::default(),
             id: "dQw4w9WgXcQ".into(),
             title: "Example".into(),
             artist: "Example".into(),

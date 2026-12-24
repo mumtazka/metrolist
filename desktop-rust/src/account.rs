@@ -136,6 +136,7 @@ impl Account {
                     let id = snippet.pointer("/resourceId/videoId")?.as_str()?;
                     valid_id(id).then_some(())?;
                     Some(Track {
+                        content: Default::default(),
                         id: id.into(),
                         title: snippet["title"].as_str()?.into(),
                         artist: snippet["videoOwnerChannelTitle"]

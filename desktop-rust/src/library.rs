@@ -343,6 +343,7 @@ mod tests {
         fs::write(&helper, "#!/bin/sh\nprintf 'finished' > audio.opus\n").unwrap();
         fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
         let track = Track {
+            content: Default::default(),
             id: "dQw4w9WgXcQ".into(),
             title: "Example".into(),
             artist: "Example".into(),

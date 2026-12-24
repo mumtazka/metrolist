@@ -135,9 +135,10 @@ impl Desktop {
                         .items
                         .iter()
                         .filter(|item| {
-                            self.search_category.is_none_or(|category| {
-                                category == item.category() && seen.insert(item.parts().0)
-                            })
+                            self.preferences.content_filters.allows(item)
+                                && self.search_category.is_none_or(|category| {
+                                    category == item.category() && seen.insert(item.parts().0)
+                                })
                         })
                         .collect::<Vec<_>>();
                     if items.is_empty() {
