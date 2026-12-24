@@ -40,7 +40,12 @@ use std::{
 type LyricsResult = Result<lyrics::Lyrics, lyrics::LookupError>;
 
 enum CatalogContent {
-    Home(Vec<Track>, Vec<Section>, Vec<catalog::HomeChip>),
+    Home(
+        Vec<Track>,
+        Vec<Section>,
+        Vec<catalog::HomeChip>,
+        Option<catalog::Continuation>,
+    ),
     Tracks(Vec<Track>),
     Sections(Vec<Section>),
 }
@@ -294,6 +299,12 @@ struct Radio {
     advance: bool,
 }
 
+struct HomeSnapshot {
+    tracks: Vec<Track>,
+    sections: Vec<Section>,
+    chips: Vec<catalog::HomeChip>,
+    paging: catalog::Paging,
+}
 struct Desktop {
     agent: ureq::Agent,
     query: String,
@@ -340,8 +351,13 @@ struct Desktop {
     home_chip: Option<catalog::HomeChip>,
     search_category: Option<Category>,
     filtered_results: Option<Result<Vec<Section>, String>>,
-    filter_request: Option<Receiver<Result<Vec<Section>, String>>>,
-    supplemental_songs: Option<Receiver<Result<Vec<Section>, String>>>,
+    filter_request: Option<Receiver<Result<catalog::CatalogPage, String>>>,
+    supplemental_songs: Option<Receiver<Result<catalog::CatalogPage, String>>>,
+    home_snapshot: Option<HomeSnapshot>,
+    filter_cache: std::collections::HashMap<Category, (Vec<Section>, catalog::Paging)>,
+    paging: catalog::Paging,
+    page_request: Option<Receiver<Result<catalog::CatalogPage, String>>>,
+    page_error: Option<String>,
     pending: Option<Receiver<Result<CatalogContent, String>>>,
     player: Option<Player>,
     playback_context: egui::Context,
@@ -504,6 +520,11 @@ impl Desktop {
             filtered_results: None,
             filter_request: None,
             supplemental_songs: None,
+            home_snapshot: None,
+            filter_cache: Default::default(),
+            paging: Default::default(),
+            page_request: None,
+            page_error: None,
             pending: None,
             player: None,
             playback_context: ctx.clone(),
@@ -668,6 +689,10 @@ impl Desktop {
         self.filtered_results = None;
         self.filter_request = None;
         self.supplemental_songs = None;
+        self.filter_cache.clear();
+        self.paging = Default::default();
+        self.page_request = None;
+        self.page_error = None;
         if matches!(page, Page::Cached) {
             self.imported_cache = library::kotlin_cache();
             self.refresh_native_cache();
@@ -721,8 +746,11 @@ impl Desktop {
                 | Page::Cached
                 | Page::LocalPlaylist(_)
                 | Page::Settings => return,
-                Page::Home => catalog::home(&agent, home_chip.as_ref())
-                    .map(|(tracks, sections, chips)| CatalogContent::Home(tracks, sections, chips)),
+                Page::Home => catalog::home(&agent, home_chip.as_ref()).map(
+                    |(tracks, sections, chips, continuation)| {
+                        CatalogContent::Home(tracks, sections, chips, continuation)
+                    },
+                ),
                 Page::Search(query) => catalog::search(&agent, &query).map(|mut sections| {
                     search_rank::rank(&mut sections, &query, &familiar, true);
                     CatalogContent::Sections(sections)
@@ -1610,6 +1638,30 @@ impl Desktop {
             });
         ui.add_space(12.0);
         if let Some(next) = next {
+            if next.is_none() {
+                if let Some(previous) = self.home_snapshot.take() {
+                    self.home_chip = None;
+                    self.pending = None;
+                    self.page_request = None;
+                    self.page_error = None;
+                    self.results = Ok(previous.tracks);
+                    self.sections = previous.sections;
+                    self.home_chips = previous.chips;
+                    self.paging = previous.paging;
+                    ui.ctx().request_repaint();
+                    return;
+                }
+            } else if self.home_chip.is_none()
+                && self.pending.is_none()
+                && let Ok(tracks) = &self.results
+            {
+                self.home_snapshot = Some(HomeSnapshot {
+                    tracks: tracks.clone(),
+                    sections: self.sections.clone(),
+                    chips: self.home_chips.clone(),
+                    paging: self.paging.clone(),
+                });
+            }
             self.home_chip = next;
             self.load(ui.ctx(), Page::Home);
         }
@@ -1976,15 +2028,21 @@ impl Desktop {
         self.search_category = category;
         self.filtered_results = None;
         self.filter_request = None;
+        self.page_request = None;
+        self.page_error = None;
+        self.paging = Default::default();
+        #[cfg(debug_assertions)]
+        if std::env::var_os("METROLIST_UI_QA").is_some() {
+            return;
+        }
         if let Some(category) = category
             && let Page::Search(query) = &self.page
-            && !(category == Category::Song && self.supplemental_songs.is_some())
-            && !self
-                .sections
-                .iter()
-                .flat_map(|section| &section.items)
-                .any(|item| item.category() == category)
         {
+            if let Some((sections, paging)) = self.filter_cache.get(&category) {
+                self.filtered_results = Some(Ok(sections.clone()));
+                self.paging = paging.clone();
+                return;
+            }
             let query = query.clone();
             let familiar = self.search_history_ids();
             let agent = self.agent.clone();
@@ -1992,12 +2050,49 @@ impl Desktop {
             let (send, receive) = mpsc::channel();
             self.filter_request = Some(receive);
             std::thread::spawn(move || {
-                let result =
-                    catalog::search_category(&agent, &query, category).map(|mut sections| {
-                        search_rank::rank(&mut sections, &query, &familiar, false);
-                        sections
-                    });
+                let result = catalog::search_category(&agent, &query, category).map(|mut page| {
+                    search_rank::rank(&mut page.sections, &query, &familiar, false);
+                    page
+                });
                 let _ = send.send(result);
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn more_metadata_button(&mut self, ui: &mut egui::Ui) {
+        let home = self.page == Page::Home;
+        if !home && self.search_category.is_none() {
+            return;
+        }
+        let Some(token) = self.paging.next.clone() else {
+            return;
+        };
+        if self.page_request.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading more…");
+            });
+            return;
+        }
+        if let Some(error) = &self.page_error {
+            ui.label(error);
+        }
+        if ui
+            .button(if self.page_error.is_some() {
+                "Retry loading more"
+            } else {
+                "Load more"
+            })
+            .clicked()
+        {
+            self.page_error = None;
+            let agent = self.agent.clone();
+            let ctx = ui.ctx().clone();
+            let (send, receive) = mpsc::channel();
+            self.page_request = Some(receive);
+            std::thread::spawn(move || {
+                let _ = send.send(catalog::more_metadata(&agent, home, &token));
                 ctx.request_repaint();
             });
         }
@@ -5192,7 +5287,14 @@ impl eframe::App for Desktop {
         if let Some(request) = &self.filter_request {
             match request.try_recv() {
                 Ok(result) => {
-                    self.filtered_results = Some(result);
+                    self.filtered_results = Some(result.map(|page| {
+                        self.paging = catalog::Paging::new(page.continuation);
+                        if let Some(category) = self.search_category {
+                            self.filter_cache
+                                .insert(category, (page.sections.clone(), self.paging.clone()));
+                        }
+                        page.sections
+                    }));
                     self.filter_request = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -5204,11 +5306,38 @@ impl eframe::App for Desktop {
             }
         }
 
+        if let Some(request) = &self.page_request {
+            match request.try_recv() {
+                Ok(Ok(page)) => {
+                    if self.page == Page::Home {
+                        self.paging.append(&mut self.sections, page, true);
+                    } else if let (Some(category), Some(Ok(sections))) =
+                        (self.search_category, &mut self.filtered_results)
+                    {
+                        self.paging.append(sections, page, false);
+                        self.filter_cache
+                            .insert(category, (sections.clone(), self.paging.clone()));
+                    }
+                    self.page_request = None;
+                }
+                Ok(Err(error)) => {
+                    self.page_error = Some(error);
+                    self.page_request = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.page_error = Some("The catalog request ended unexpectedly.".into());
+                    self.page_request = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         if let Some(request) = &self.supplemental_songs {
             match request.try_recv() {
                 Ok(result) => {
                     self.supplemental_songs = None;
-                    if let Ok(sections) = result {
+                    if let Ok(page) = result {
+                        let sections = page.sections;
                         let mut known = self
                             .sections
                             .iter()
@@ -5238,10 +5367,12 @@ impl eframe::App for Desktop {
                 Ok(result) => {
                     match result {
                         Ok(CatalogContent::Tracks(tracks)) => self.results = Ok(tracks),
-                        Ok(CatalogContent::Home(tracks, sections, chips)) => {
+                        Ok(CatalogContent::Home(tracks, sections, chips, continuation)) => {
+                            self.paging = catalog::Paging::new(continuation);
                             self.results = Ok(tracks);
                             self.sections = sections;
-                            if !chips.is_empty() || self.home_chip.is_none() {
+                            // Keep the original chip strip while a mood feed is active.
+                            if self.home_chip.is_none() || self.home_chips.is_empty() {
                                 self.home_chips = chips;
                             }
                         }
@@ -5632,6 +5763,7 @@ impl eframe::App for Desktop {
                                     }
                                 } else {
                                     self.home_mix(ui);
+                                    self.more_metadata_button(ui);
                                 }
                             });
                     });

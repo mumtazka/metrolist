@@ -88,12 +88,23 @@ fn home_chips(body: &Value) -> Vec<HomeChip> {
 pub fn home(
     agent: &ureq::Agent,
     chip: Option<&HomeChip>,
-) -> Result<(Vec<Track>, Vec<Section>, Vec<HomeChip>), String> {
+) -> Result<
+    (
+        Vec<Track>,
+        Vec<Section>,
+        Vec<HomeChip>,
+        Option<Continuation>,
+    ),
+    String,
+> {
     let query = match chip {
         Some(chip) => json!({"browseId":chip.browse_id,"params":chip.params}),
         None => json!({"browseId":"FEmusic_home"}),
     };
-    load(agent, "browse", query).map(|body| (tracks(&body), sections(&body), home_chips(&body)))
+    load(agent, "browse", query).map(|body| {
+        let cursor = body.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer").and_then(cursor);
+        (tracks(&body), sections(&body), home_chips(&body), context_cursor(&body, cursor))
+    })
 }
 
 #[test]
@@ -119,14 +130,51 @@ pub fn search_category(
     agent: &ureq::Agent,
     query: &str,
     category: Category,
-) -> Result<Vec<Section>, String> {
+) -> Result<CatalogPage, String> {
     let params = match category {
         Category::Song => "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D",
         Category::Album => "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D",
         Category::Artist => "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D",
         Category::Playlist => "EgeKAQQoAEABagoQAxAEEAoQCRAF",
     };
-    load(agent, "search", json!({"query": query, "params": params})).map(|body| sections(&body))
+    load(agent, "search", json!({"query": query, "params": params}))
+        .map(|body| filtered_page(&body))
+}
+fn filtered_page(body: &Value) -> CatalogPage {
+    let entries = body.pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .and_then(Value::as_array);
+    let continuation = entries
+        .into_iter()
+        .flatten()
+        .find_map(|section| section.get("musicShelfRenderer").and_then(cursor));
+    let mut sections = sections(body);
+    let mut known: HashSet<_> = sections
+        .iter()
+        .flat_map(|s| &s.items)
+        .map(|item| (item.category(), item.parts().0.to_owned()))
+        .collect();
+    let extra: Vec<_> = entries
+        .into_iter()
+        .flatten()
+        .filter_map(|section| {
+            section
+                .pointer("/itemSectionRenderer/contents")
+                .and_then(Value::as_array)
+        })
+        .flatten()
+        .filter_map(parse_item)
+        .filter(|item| known.insert((item.category(), item.parts().0.to_owned())))
+        .collect();
+    if !extra.is_empty() {
+        sections.push(Section {
+            title: "More results".into(),
+            items: extra,
+        });
+    }
+    CatalogPage {
+        sections,
+        continuation: context_cursor(body, continuation),
+    }
 }
 
 pub fn radio(agent: &ureq::Agent, seed: &str) -> Result<Vec<Track>, String> {
@@ -230,17 +278,41 @@ pub fn explore(agent: &ureq::Agent, id: &str) -> Result<Vec<Section>, String> {
     })
 }
 
-fn load(agent: &ureq::Agent, endpoint: &str, mut body: Value) -> Result<Value, String> {
+fn load(agent: &ureq::Agent, endpoint: &str, body: Value) -> Result<Value, String> {
+    load_with_cursor(agent, endpoint, body, None)
+}
+fn load_with_cursor(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    mut body: Value,
+    continuation: Option<&Continuation>,
+) -> Result<Value, String> {
     let origin = "https://music.youtube.com";
     let version = "1.20261006.10.00";
     body["context"] = json!({"client":{
         "clientName":"WEB_REMIX", "clientVersion":version, "hl":"en", "gl":"US"
     }});
+    if let Some(visitor) = continuation.and_then(|c| c.visitor.as_ref()) {
+        body["context"]["client"]["visitorData"] = json!(visitor);
+    }
     let url = format!("{origin}/youtubei/v1/{endpoint}");
+    // Match the pinned Kotlin InnerTubeX metadata transport:
+    // browse sends its cursor in BrowseBody, search uses both query parameters.
+    if endpoint == "browse"
+        && let Some(token) = continuation
+    {
+        body["continuation"] = json!(token.token);
+    }
     let request = || {
-        agent
-            .post(&url)
-            .query("prettyPrint", "false")
+        let mut request = agent.post(&url).query("prettyPrint", "false");
+        if endpoint == "search"
+            && let Some(token) = continuation
+        {
+            request = request
+                .query("continuation", &token.token)
+                .query("ctoken", &token.token);
+        }
+        request
             .set("X-Origin", origin)
             .set("Referer", "https://music.youtube.com/")
             .set(
@@ -270,7 +342,12 @@ fn load(agent: &ureq::Agent, endpoint: &str, mut body: Value) -> Result<Value, S
     let body: Value = response
         .into_json()
         .map_err(|_| "Invalid YouTube response.")?;
-    if body.get("contents").is_none() {
+    if body.get("contents").is_none()
+        && continuation.is_none_or(|_| {
+            body.get("continuationContents").is_none()
+                && body.get("onResponseReceivedActions").is_none()
+        })
+    {
         return Err("YouTube returned an unsupported response.".into());
     }
     Ok(body)
@@ -343,10 +420,192 @@ impl Item {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Section {
     pub title: String,
     pub items: Vec<Item>,
+}
+
+/// The active metadata page and its server-provided cursor. Never infer tokens.
+#[derive(Clone, Debug)]
+pub struct CatalogPage {
+    pub sections: Vec<Section>,
+    pub continuation: Option<Continuation>,
+}
+
+/// Retain only anonymous, server-issued visitor context for this metadata feed.
+/// Keeping it with the cursor prevents unrelated requests from replacing it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Continuation {
+    token: String,
+    visitor: Option<String>,
+}
+impl std::fmt::Debug for Continuation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Continuation")
+            .field("has_visitor", &self.visitor.is_some())
+            .finish_non_exhaustive()
+    }
+}
+fn context_cursor(body: &Value, token: Option<String>) -> Option<Continuation> {
+    let visitor = body
+        .pointer("/responseContext/visitorData")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
+        .map(str::to_owned);
+    token.map(|token| Continuation { token, visitor })
+}
+
+fn valid_cursor(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 8192)
+        .map(str::to_owned)
+}
+fn cursor(renderer: &Value) -> Option<String> {
+    renderer.get("continuations").and_then(Value::as_array).into_iter().flatten()
+        .find_map(|entry| entry.pointer("/nextContinuationData/continuation").and_then(valid_cursor))
+        .or_else(|| renderer.get("contents").and_then(Value::as_array).into_iter().flatten()
+            .find_map(|entry| entry.pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token").and_then(valid_cursor)))
+}
+fn continuation_page(body: &Value, home: bool) -> CatalogPage {
+    let key = if home {
+        "sectionListContinuation"
+    } else {
+        "musicShelfContinuation"
+    };
+    let renderer = body.get("continuationContents").and_then(|v| v.get(key));
+    let actions = body
+        .get("onResponseReceivedActions")
+        .and_then(Value::as_array);
+    let entries = renderer
+        .and_then(|v| v.get("contents"))
+        .and_then(Value::as_array)
+        .or_else(|| {
+            actions?.iter().find_map(|action| {
+                action
+                    .pointer("/appendContinuationItemsAction/continuationItems")
+                    .and_then(Value::as_array)
+            })
+        });
+    let Some(entries) = entries else {
+        return CatalogPage {
+            sections: Vec::new(),
+            continuation: None,
+        };
+    };
+    let sections = if home {
+        sections(&Value::Array(entries.clone()))
+    } else {
+        let items: Vec<_> = entries.iter().filter_map(parse_item).collect();
+        if items.is_empty() {
+            Vec::new()
+        } else {
+            vec![Section {
+                title: "More results".into(),
+                items,
+            }]
+        }
+    };
+    let continuation = if sections.is_empty() {
+        None
+    } else {
+        renderer.and_then(cursor).or_else(|| {
+            entries.iter().find_map(|entry| {
+                entry
+                    .pointer(
+                        "/continuationItemRenderer/continuationEndpoint/continuationCommand/token",
+                    )
+                    .and_then(valid_cursor)
+            })
+        })
+    };
+    CatalogPage {
+        sections,
+        continuation: context_cursor(body, continuation),
+    }
+}
+pub fn more_metadata(
+    agent: &ureq::Agent,
+    home: bool,
+    token: &Continuation,
+) -> Result<CatalogPage, String> {
+    if token.token.is_empty() || token.token.len() > 8192 {
+        return Err("Invalid catalog pagination token.".into());
+    }
+    load_with_cursor(
+        agent,
+        if home { "browse" } else { "search" },
+        json!({}),
+        Some(token),
+    )
+    .map(|body| {
+        let mut page = continuation_page(&body, home);
+        if let Some(next) = &mut page.continuation {
+            if next.visitor.is_none() {
+                next.visitor = token.visitor.clone();
+            }
+        }
+        page
+    })
+}
+
+/// Bound each feed, stop repeated cursors, and preserve the user's result order.
+#[derive(Clone, Debug, Default)]
+pub struct Paging {
+    pub next: Option<Continuation>,
+    seen: HashSet<String>,
+}
+impl Paging {
+    pub fn new(next: Option<Continuation>) -> Self {
+        Self {
+            next,
+            seen: HashSet::new(),
+        }
+    }
+    pub fn append(&mut self, sections: &mut Vec<Section>, mut page: CatalogPage, home: bool) {
+        if let Some(token) = self.next.take() {
+            self.seen.insert(token.token);
+        }
+        let mut changed = false;
+        if home {
+            for mut section in page.sections.drain(..) {
+                if let Some(existing) = sections.iter_mut().find(|s| s.title == section.title) {
+                    let mut known: HashSet<_> = existing
+                        .items
+                        .iter()
+                        .map(|item| (item.category(), item.parts().0.to_owned()))
+                        .collect();
+                    section
+                        .items
+                        .retain(|item| known.insert((item.category(), item.parts().0.to_owned())));
+                    changed |= !section.items.is_empty();
+                    existing.items.extend(section.items);
+                } else if !section.items.is_empty() {
+                    changed = true;
+                    sections.push(section);
+                }
+            }
+        } else {
+            let mut known: HashSet<_> = sections
+                .iter()
+                .flat_map(|s| &s.items)
+                .map(|item| (item.category(), item.parts().0.to_owned()))
+                .collect();
+            for mut section in page.sections.drain(..) {
+                section
+                    .items
+                    .retain(|item| known.insert((item.category(), item.parts().0.to_owned())));
+                if !section.items.is_empty() {
+                    changed = true;
+                    sections.push(section);
+                }
+            }
+        }
+        self.next = page
+            .continuation
+            .filter(|token| changed && self.seen.len() < 12 && !self.seen.contains(&token.token));
+    }
 }
 
 fn valid_browse_id(id: &str) -> bool {
@@ -712,5 +971,154 @@ mod tests {
                 duration_ms: None,
             }]
         );
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+
+    fn row(id: &str) -> Value {
+        json!({"musicResponsiveListItemRenderer": {
+            "playlistItemData": {"videoId": id},
+            "flexColumns": [
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Test title"}]}}},
+                {"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Test artist"}]}}}
+            ]
+        }})
+    }
+    fn next(token: &str) -> Value {
+        json!([{"nextContinuationData":{"continuation":token}}])
+    }
+    fn shelf(title: &str, id: &str) -> Value {
+        json!({"musicCarouselShelfRenderer":{"header":{"musicCarouselShelfBasicHeaderRenderer":{"title":{"runs":[{"text":title}]}}},"contents":[row(id)]}})
+    }
+    #[test]
+    fn home_continuation_preserves_sections_and_stops_repeated_tokens() {
+        let mut sections = super::sections(&shelf("Mix", "abcdefghijk"));
+        let mut paging = Paging::new(context_cursor(
+            &json!({"responseContext":{"visitorData":"visitor-a"}}),
+            Some("one".into()),
+        ));
+        let page = continuation_page(
+            &json!({"continuationContents":{"sectionListContinuation":{
+                "contents":[shelf("Mix","abcdefghijk"),shelf("Mix","lmnopqrstuv"),shelf("Fresh","12345678901")],
+                "continuations":next("two")
+            }}}),
+            true,
+        );
+        paging.append(&mut sections, page, true);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].items.len(), 2);
+        assert_eq!(paging.next.as_ref().map(|c| c.token.as_str()), Some("two"));
+        let page = continuation_page(
+            &json!({"continuationContents":{"sectionListContinuation":{
+                "contents":[shelf("Mix","98765432109")],"continuations":next("one")
+            }}}),
+            true,
+        );
+        paging.append(&mut sections, page, true);
+        assert_eq!(sections[0].items.len(), 3);
+        assert_eq!(paging.next, None);
+    }
+    #[test]
+    fn filtered_search_keeps_shelf_token_and_deduplicates_continuation() {
+        let body = json!({"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[
+            {"musicShelfRenderer":{"contents":[row("abcdefghijk")],"continuations":next("next-page")}},
+            {"itemSectionRenderer":{"contents":[row("lmnopqrstuv")]}}
+        ]}}}}]}}});
+        let mut page = filtered_page(&body);
+        assert_eq!(page.sections.iter().flat_map(|s| &s.items).count(), 2);
+        let mut paging = Paging::new(page.continuation.take());
+        assert_eq!(
+            paging.next.as_ref().map(|c| c.token.as_str()),
+            Some("next-page")
+        );
+        let next_page = continuation_page(
+            &json!({"continuationContents":{"musicShelfContinuation":{
+                "contents":[row("abcdefghijk"),row("12345678901")],"continuations":next("another")
+            }}}),
+            false,
+        );
+        paging.append(&mut page.sections, next_page, false);
+        assert_eq!(page.sections.iter().flat_map(|s| &s.items).count(), 3);
+        assert_eq!(
+            paging.next.as_ref().map(|c| c.token.as_str()),
+            Some("another")
+        );
+        let empty = continuation_page(
+            &json!({"continuationContents":{"musicShelfContinuation":{
+                "contents":[],"continuations":next("ignored")
+            }}}),
+            false,
+        );
+        assert_eq!(empty.continuation, None);
+    }
+    #[test]
+    fn modern_continuation_action_and_page_limit_are_bounded() {
+        let response = json!({"onResponseReceivedActions":[{"appendContinuationItemsAction":{"continuationItems":[row("abcdefghijk"),
+            {"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"two"}}}}
+        ]}}]});
+        let page = continuation_page(&response, false);
+        assert_eq!(
+            page.continuation.as_ref().map(|c| c.token.as_str()),
+            Some("two")
+        );
+        let mut paging = Paging::new(context_cursor(&json!({}), Some("first".into())));
+        let mut sections = Vec::new();
+        for n in 0..12 {
+            let page = CatalogPage {
+                sections: vec![Section {
+                    title: "More".into(),
+                    items: vec![parse_item(&row(&format!("{n:011}"))).unwrap()],
+                }],
+                continuation: context_cursor(&json!({}), Some(format!("page-{n}"))),
+            };
+            paging.append(&mut sections, page, false);
+        }
+        assert_eq!(paging.next, None);
+        assert_eq!(sections.iter().flat_map(|s| &s.items).count(), 12);
+        assert!(valid_cursor(&json!("x".repeat(8193))).is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "live public catalog metadata only; no playback"]
+fn live_metadata_continuation_shapes() {
+    let agent = client();
+    fn inspect(agent: &ureq::Agent, home: bool, token: &Continuation, first: usize) {
+        let page = more_metadata(agent, home, token).unwrap();
+        let count: usize = page.sections.iter().map(|s| s.items.len()).sum();
+        println!(
+            "home={home} initial_items={first} next_items={count} has_next={}",
+            page.continuation.is_some()
+        );
+        assert!(
+            count > 0,
+            "server supplied a cursor but no metadata was parsed"
+        );
+    }
+    let (_, home_sections, _, token) = home(&agent, None).unwrap();
+    if let Some(token) = token {
+        inspect(
+            &agent,
+            true,
+            &token,
+            home_sections.iter().map(|s| s.items.len()).sum(),
+        );
+    } else {
+        println!("No Home cursor supplied by server");
+    }
+    let page = search_category(&agent, "ambient", Category::Song).unwrap();
+    if let Some(token) = page.continuation {
+        inspect(
+            &agent,
+            false,
+            &token,
+            page.sections.iter().map(|s| s.items.len()).sum(),
+        );
+    } else {
+        println!("No filtered-search cursor supplied by server");
     }
 }

@@ -94,6 +94,10 @@ impl Desktop {
             Some(Ok(results)) => results,
             Some(Err(error)) => {
                 ui.label(error);
+                if ui.button("Retry").clicked() {
+                    let category = self.search_category.take();
+                    self.select_search_category(ui.ctx(), category);
+                }
                 return;
             }
             None => &self.sections,
@@ -112,7 +116,13 @@ impl Desktop {
         let mut action = None;
         let mut has_items = false;
         let mut seen = std::collections::HashSet::new();
+        let height = if self.paging.next.is_some() {
+            (ui.available_height() - 54.0).max(96.0)
+        } else {
+            ui.available_height()
+        };
         egui::ScrollArea::vertical()
+            .max_height(height)
             .id_salt((
                 self.page.scroll_id(),
                 self.search_category,
@@ -158,6 +168,7 @@ impl Desktop {
                     }
                 }
             });
+        self.more_metadata_button(ui);
         if !has_items {
             empty_results(ui);
         }
