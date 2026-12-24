@@ -53,13 +53,19 @@ fn run(
     let timeout = Some(Duration::from_secs(8));
     tcp.set_write_timeout(timeout).map_err(|e| e.to_string())?;
     tcp.set_read_timeout(timeout).map_err(|e| e.to_string())?;
-    let control = tcp.try_clone().map_err(|e| e.to_string())?;
     let config = WebSocketConfig::default()
         .max_message_size(Some(262144))
         .max_frame_size(Some(262144));
     let (mut ws, _) = tungstenite::client_tls_with_config(url.as_str(), tcp, Some(config), None)
         .map_err(|_| "WebSocket handshake failed")?;
-    control
+    // Windows keeps timeout options on the individual socket handle. Set the
+    // polling timeout on the stream that the websocket actually reads from.
+    let socket = match ws.get_mut() {
+        tungstenite::stream::MaybeTlsStream::Plain(socket) => socket,
+        tungstenite::stream::MaybeTlsStream::Rustls(stream) => &mut stream.sock,
+        _ => return Err("Unsupported room transport".into()),
+    };
+    socket
         .set_read_timeout(Some(Duration::from_millis(60)))
         .map_err(|e| e.to_string())?;
     let mut ping = Instant::now();

@@ -48,7 +48,7 @@ cd metrolist
 cargo run --locked --release --manifest-path desktop-rust/Cargo.toml
 ```
 
-On Linux, `./desktop-rust/build.sh run` also builds and launches the app (it cleans previous package release artifacts first). Run `./desktop-rust/build.sh` to build without launching. A local audio path or drag-and-drop file can be used for playback. The same Cargo command is suitable for a Windows terminal, with the matching mpv DLL available at runtime.
+On Linux, `./desktop-rust/build.sh run` also builds and launches the app (it cleans previous package release artifacts first). Run `./desktop-rust/build.sh` to build without launching. A local audio path or drag-and-drop file can be used for playback. The same Cargo command is suitable for a Windows terminal. For a portable Windows package, place the matching-architecture `mpv-2.dll` alongside `metrolist-desktop.exe` (or on PATH); libmpv is required for playback. `yt-dlp` is needed for supported online stream extraction, not local playback.
 
 ### Quick controls
 
@@ -66,7 +66,7 @@ Click a synchronized lyric line to seek when line timings are available. LRCLIB 
 Under **Settings → Desktop widgets**, enable wallpaper lyrics, the CAVA wallpaper visualizer, or the floating player. Install `cava` (Linux) or `cava.exe` (Windows) on PATH for system audio visualizing.
 
 - Linux: wallpaper widgets need a Wayland compositor supporting wlr-layer-shell, such as Hyprland, and Quickshell. End-4 settings can be imported without modifying the original configuration.
-- Windows: wallpaper widgets use Explorer's wallpaper layer; CAVA can use WASAPI loopback. Actual behavior requires physical Windows verification.
+- Windows: wallpaper widgets use Explorer's wallpaper layer; CAVA can use WASAPI loopback. `cava.exe` is optional for the visualizer, is not bundled by Cargo, and must be on PATH (or in the launcher's application directory if it adds that directory to PATH). If it is missing, the visualizer reports a CAVA status error; other playback and UI features remain available. Actual wallpaper-layer behavior requires physical Windows verification.
 - The floating player is independent of wallpaper widgets. Position, font, colors and other controls are configurable.
 
 ### Google account (optional)
